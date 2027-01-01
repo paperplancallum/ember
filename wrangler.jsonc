@@ -19,6 +19,9 @@
   // Previews below can't run Ember.
   "workers_dev": true,
   "preview_urls": false,
+  "routes": [
+    { "pattern": "chat.paperplan.co", "custom_domain": true }
+  ],
   // Workers Builds builds each branch but the production one as a Preview, which `wrangler preview` won't
   // make without this block. Empty, it gives a Preview none of the bindings below, and preview_urls gives
   // it no address, so a branch's build only checks that Ember builds.
