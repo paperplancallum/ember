@@ -7,6 +7,7 @@ import { initialThreadState, threadReducer } from "@/lib/thread-state";
 import { UPLOAD_FAILED, UploadError, uploadFile } from "@/lib/uploads";
 import { useLatestReducer } from "./use-latest-reducer";
 import { isTooLong, messageActionsOf, pendingMessage, previewAdderOf, TYPING_TTL_MS, type RoomFrames } from "./use-room";
+import { SavedThreadBusContext } from "./use-saved-threads";
 import { ThreadFollowBusContext } from "./use-thread-follows";
 
 /**
@@ -20,6 +21,7 @@ import { ThreadFollowBusContext } from "./use-thread-follows";
 export function useThread(roomId: string, frames: RoomFrames, status: ConnectionStatus, offline: boolean, me: User, parentId: string, openedAt?: string) {
   const [state, dispatch, latest] = useLatestReducer(threadReducer, () => initialThreadState({ parentId, replyId: openedAt }));
   const followBus = useContext(ThreadFollowBusContext);
+  const savedBus = useContext(SavedThreadBusContext);
   const { send } = frames;
   const closed = useRef(false);
   // As the room's timeline takes back what was left unsent there, the thread takes back its replies.
@@ -47,6 +49,12 @@ export function useThread(roomId: string, frames: RoomFrames, status: Connection
       if (change.roomId === roomId && change.threadId === parentId) dispatch({ type: "following", following: change.following });
     });
   }, [followBus, roomId, parentId]);
+
+  useEffect(() => {
+    return savedBus.listen((change) => {
+      if (change.roomId === roomId && change.threadId === parentId) dispatch({ type: "saved", saved: change.saved });
+    });
+  }, [savedBus, roomId, parentId]);
 
   useEffect(() => {
     closed.current = false;
@@ -171,6 +179,7 @@ export function useThread(roomId: string, frames: RoomFrames, status: Connection
   const dismissNotice = useCallback(() => dispatch({ type: "dismiss-notice" }), []);
   const givenBack = useCallback((clientMessageId: string, taken: boolean) => dispatch({ type: "given-back", clientMessageId, taken }), []);
   const setFollowing = useCallback((following: boolean) => dispatch({ type: "following", following }), []);
+  const setSaved = useCallback((saved: boolean) => dispatch({ type: "saved", saved }), []);
 
-  return { state, postReply, postFiles, loadOlder, jump, messageActions, dismissNotice, givenBack, setFollowing };
+  return { state, postReply, postFiles, loadOlder, jump, messageActions, dismissNotice, givenBack, setFollowing, setSaved };
 }

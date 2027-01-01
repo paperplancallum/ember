@@ -21,6 +21,7 @@ import { activeStore, watchUse } from "@/lib/presence";
 import { reconnectingSocket } from "@/lib/reconnecting-socket";
 import { NO_ROOM_LIST, roomListReducer, type RoomAnswer } from "@/lib/room-list";
 import { withTheme } from "@/lib/theme";
+import { savedThreadBus } from "./use-saved-threads";
 import { threadFollowBus } from "./use-thread-follows";
 
 /**
@@ -131,6 +132,7 @@ export function useSidebar(
   const [{ list, askAgain }, change] = useReducer(roomListReducer, NO_ROOM_LIST);
   const [active] = useState(activeStore);
   const [threadFollows] = useState(threadFollowBus);
+  const [savedThreadsBus] = useState(savedThreadBus);
   // How many times the count of open reports has come, with a list or from the socket, which the Reports
   // list loads again on: reports can be made and handled with the count left as it was, as they may have
   // been while the socket wasn't connected.
@@ -138,6 +140,8 @@ export function useSidebar(
   // How many times the sidebar has refreshed or the socket has said followed threads changed, which the
   // Threads page reloads on: a reply in an already-unread thread or during a disconnect can leave counts unchanged.
   const [threadsHeard, setThreadsHeard] = useState(0);
+  // How many times the sidebar has refreshed or the socket has said saved threads changed, which /later reloads on.
+  const [savedThreadsHeard, setSavedThreadsHeard] = useState(0);
   // How many lists the server has sent, which notifications of the rooms read are closed again by: a push
   // can be shown after its room was read, as when a phone was put away.
   const [listsHeard, setListsHeard] = useState(0);
@@ -163,6 +167,7 @@ export function useSidebar(
         change({ type: "loaded", list: copy.sidebar });
         setReportsHeard((heard) => heard + 1);
         setThreadsHeard((heard) => heard + 1);
+        setSavedThreadsHeard((heard) => heard + 1);
         setListsHeard((heard) => heard + 1);
         setAnswered(true);
       } catch (error) {
@@ -327,6 +332,13 @@ export function useSidebar(
           return;
         case "thread.follow":
           return threadFollows.hear({ roomId: frame.roomId, threadId: frame.threadId, following: frame.following });
+        case "saved_threads.changed":
+          setSavedThreadsHeard((heard) => heard + 1);
+          change({ type: "savedThreads", count: frame.savedThreads });
+          if (frame.roomId !== undefined && frame.threadId !== undefined && frame.saved !== undefined) {
+            savedThreadsBus.hear({ roomId: frame.roomId, threadId: frame.threadId, saved: frame.saved });
+          }
+          return;
         case "invitation.dismissed":
           return change({ type: "invitation dismissed" });
         case "rooms.reordered":
@@ -451,5 +463,5 @@ export function useSidebar(
     };
   }, [onSessionChanged]);
 
-  return { list, answered, change, refresh, askForRoom, askForHangSounds, askForYou, askForTheme, active, hangChanges, reportsHeard, threadsHeard, threadFollows, listsHeard };
+  return { list, answered, change, refresh, askForRoom, askForHangSounds, askForYou, askForTheme, active, hangChanges, reportsHeard, threadsHeard, savedThreadsHeard, threadFollows, savedThreadsBus, listsHeard };
 }

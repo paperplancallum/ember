@@ -1188,4 +1188,64 @@ describe("ThreadsPage", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled());
     expect(screen.getByRole("button", { name: "Mark all read" })).toBeInTheDocument();
   });
+
+  it("toggles Save for later / Remove from Later from a thread card menu", async () => {
+    const calls: Array<{ url: string; method?: string; body: unknown }> = [];
+    serve({
+      "GET /api/threads": () => Response.json({ threads: [{ ...readThread, saved: false }], next: null } satisfies FollowedThreads),
+      "PUT /api/rooms/design/threads/m2/save": (_path, init) => {
+        const body = JSON.parse(String(init?.body)) as { saved: boolean };
+        calls.push({ url: "/api/rooms/design/threads/m2/save", method: init?.method, body });
+        return Response.json({ saved: body.saved, savedThreads: body.saved ? 1 : 0 });
+      },
+    });
+
+    const { user } = showPage();
+    await screen.findByText("New icon set");
+    const card = screen.getByText("New icon set").closest("li")!;
+    await user.click(within(card).getByRole("button", { name: "Thread options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Save for later" }));
+    expect(calls).toEqual([{ url: "/api/rooms/design/threads/m2/save", method: "PUT", body: { saved: true } }]);
+
+    await user.click(within(card).getByRole("button", { name: "Thread options" }));
+    expect(await screen.findByRole("menuitem", { name: "Remove from Later" })).toBeInTheDocument();
+  });
+
+  it("marks a read thread card unread, displays New separator, and suppresses dwell auto-read for the visit", async () => {
+    const readCalls: string[] = [];
+    const unreadCalls: string[] = [];
+    serve({
+      "GET /api/threads": () => Response.json({ threads: [readThread], next: null } satisfies FollowedThreads),
+      "POST /api/rooms/design/threads/m2/unread": () => {
+        unreadCalls.push("m2");
+        return Response.json({ unread: 1, unreadAt: "2026-11-17T09:30:00.000Z", unreadMessageId: "r3" });
+      },
+      "POST /api/rooms/design/threads/m2/read": () => {
+        readCalls.push("m2");
+        return new Response(null, { status: 204 });
+      },
+    });
+
+    const { user } = showPage();
+    await screen.findByText("New icon set");
+    const card = screen.getByText("New icon set").closest("li")!;
+    const marker = card.querySelector("[data-thread-read-marker]")!;
+    FakeIntersectionObserver.intersect(marker, true);
+
+    await user.click(within(card).getByRole("button", { name: "Thread options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Mark unread" }));
+
+    expect(unreadCalls).toEqual(["m2"]);
+    expect(await within(card).findByRole("separator", { name: "New messages" })).toBeInTheDocument();
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        vi.advanceTimersByTime(READ_DWELL_MS * 3);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(readCalls).toEqual([]);
+  });
 });

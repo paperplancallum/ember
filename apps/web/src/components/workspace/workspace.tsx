@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
 import { ASSISTANT_ID, searchOfQuery, startingInvolvement, type Account, type AccountDeletion, type Blocks, type DirectRoom, type Favorites, type Me, type Room, type RoomId, type SavedRoomLayout, type SidebarRoom, type SidebarSection, type User, type UserId } from "@ember/protocol";
 import { ALL_HANG_SOUNDS, CAMERAS_OFF, SCREENS_OFF } from "@ember/protocol/hangs";
 import { useFlash } from "@/components/flash";
 import { Xmark } from "@/components/icons/iconoir";
+import { lazyPart } from "@/components/lazy-part";
 import { MainContent, SkipLink } from "@/components/main-content";
 import { FrameTitleBar } from "@/components/title-bar";
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,7 @@ import { usePageShown } from "@/hooks/use-page-shown";
 import { useReleaseCheck } from "@/hooks/use-release-check";
 import { ReportingContext, type OpenReport, type ReportTarget } from "@/hooks/use-reporting";
 import { useSidebar } from "@/hooks/use-sidebar";
+import { SavedThreadBusContext } from "@/hooks/use-saved-threads";
 import { ThreadFollowBusContext } from "@/hooks/use-thread-follows";
 import { agentsToAsk, canAsk } from "@/lib/agents";
 import { answerHuddleInvitation, ApiError, changeBlock, dismissInvitation, fetchWorkspaceSettings, isSignedOut, startDirect } from "@/lib/api";
@@ -58,6 +60,11 @@ import { WelcomePage } from "./welcome-page";
 
 type RarePages = typeof import("./pages");
 
+const LazyLaterPage = lazyPart<ComponentProps<RarePages["LaterPage"]>>(
+  () => loadRarePages().then((pages) => ({ default: pages.LaterPage })),
+  "col-start-3 row-span-2 flex items-center justify-center bg-background p-6 text-center text-sm text-muted-foreground max-md:col-start-1",
+);
+
 let rarePages: RarePages | undefined;
 let loadingRarePages: Promise<RarePages> | undefined;
 
@@ -95,6 +102,7 @@ const RARE_PAGES = new Set<Route["page"]>([
   "search",
   "hangs",
   "threads",
+  "later",
 ]);
 
 /**
@@ -138,6 +146,7 @@ const RAIL_PAGES = {
   search: "search",
   hangs: "room",
   threads: "room",
+  later: "room",
 } as const satisfies Record<Route["page"], RailPage>;
 
 /** Loads the page shown again, for the Worker to answer it with Campfire's 404 page, as it does for someone nobody is. */
@@ -321,7 +330,9 @@ export function Workspace({ me, workspaceName, emailConfigured = true, onEmailCo
     hangChanges,
     reportsHeard: heard,
     threadsHeard,
+    savedThreadsHeard,
     threadFollows,
+    savedThreadsBus,
     listsHeard,
   } = useSidebar(me, onSessionChanged, directory, accountHeard, shownRoomGone, changeInvitations);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -930,6 +941,8 @@ export function Workspace({ me, workspaceName, emailConfigured = true, onEmailCo
       unreadThreads={unreadThreads}
       threadMentions={threadMentions}
       onThreads={route.page === "threads"}
+      savedThreads={list?.savedThreads ?? 0}
+      onLater={route.page === "later"}
       currentRoomId={currentRoomId}
       unreadOnly={unreadOnly}
       agents={agents}
@@ -1034,6 +1047,12 @@ export function Workspace({ me, workspaceName, emailConfigured = true, onEmailCo
         return rarePage(({ HangsPage }) => <HangsPage me={me} rooms={rooms} changes={hangChanges} onFailed={failed} />);
       case "threads":
         return rarePage(({ ThreadsPage }) => <ThreadsPage me={me} rooms={rooms} unreadThreads={unreadThreads} changes={threadsHeard} onFailed={failed} />);
+      case "later":
+        return (
+          <Suspense fallback={LOADING}>
+            <LazyLaterPage me={me} rooms={rooms} changes={savedThreadsHeard + threadsHeard} onFailed={failed} />
+          </Suspense>
+        );
       case "person":
         return rarePage(({ PersonPage }) => (
           <PersonPage
@@ -1298,13 +1317,15 @@ export function Workspace({ me, workspaceName, emailConfigured = true, onEmailCo
               <OpenSearchContext value={openSearch}>
                 <HangsContext value={hangs}>
                   <ThreadFollowBusContext value={threadFollows}>
-                    <BlockingContext value={blocking}>
-                      <ReportingContext value={openReport}>
-                        <PersonCardProvider me={me} rooms={rooms} onMessage={startDirectWith} onHang={hangWith}>
-                          {layout}
-                        </PersonCardProvider>
-                      </ReportingContext>
-                    </BlockingContext>
+                    <SavedThreadBusContext value={savedThreadsBus}>
+                      <BlockingContext value={blocking}>
+                        <ReportingContext value={openReport}>
+                          <PersonCardProvider me={me} rooms={rooms} onMessage={startDirectWith} onHang={hangWith}>
+                            {layout}
+                          </PersonCardProvider>
+                        </ReportingContext>
+                      </BlockingContext>
+                    </SavedThreadBusContext>
                   </ThreadFollowBusContext>
                 </HangsContext>
               </OpenSearchContext>

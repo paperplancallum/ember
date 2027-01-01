@@ -862,8 +862,8 @@ export class ChatRoom extends DurableObject<Env> {
     return this.serially(() => this.storeFor(roomId).withIds(ids));
   }
 
-  /** Parents and newest replies for each thread in `wanted` (DO SQLite `/api/threads` loader). */
-  async threadsWithReplies(roomId: RoomId, wanted: Array<{ threadId: string; replyLimit: number }>): Promise<Array<{ threadId: string } & ThreadSnapshot>> {
+  /** Parents and newest replies for each thread in `wanted` (DO SQLite `/api/threads` and `/api/saved-threads` loader). */
+  async threadsWithReplies(roomId: RoomId, wanted: Array<{ threadId: string; replyLimit: number; includeEmpty?: boolean }>): Promise<Array<{ threadId: string } & ThreadSnapshot>> {
     return this.serially(() => this.storeFor(roomId).threadsWithReplies(wanted));
   }
 
@@ -872,9 +872,14 @@ export class ChatRoom extends DurableObject<Env> {
     return this.serially(() => this.storeFor(roomId).repliesPage(parentId, before, limit));
   }
 
-  /** Validates an undeleted top-level message for manual follow and returns its latest reply time, or null. */
+  /** Validates an undeleted top-level message for manual follow or saving and returns its latest reply time, or null. */
   async threadTarget(roomId: RoomId, threadId: string): Promise<{ latestAt: string | null } | null> {
     return this.serially(() => this.storeFor(roomId).parentSummary(threadId));
+  }
+
+  /** Target message for manually marking a thread unread (latest reply, or parent when 0 replies), or null. */
+  async threadUnreadTarget(roomId: RoomId, threadId: string): Promise<{ unreadAt: string; unreadMessageId: string; repliedAt: string } | null> {
+    return this.serially(() => this.storeFor(roomId).unreadTarget(threadId));
   }
 
   /**
@@ -1479,7 +1484,7 @@ export class ChatRoom extends DurableObject<Env> {
           parentId: frame.parentId,
           ...thread,
           ...(ephemeral.length > 0 && { ephemeral }),
-          ...(thread.parent && { following, unreadAt: state.unreadAt, unreadMessageId: state.unreadMessageId }),
+          ...(thread.parent && { following, saved: state.saved, unreadAt: state.unreadAt, unreadMessageId: state.unreadMessageId }),
         });
       }
       case "thread.close":

@@ -75,6 +75,7 @@ import {
   type RoomId,
   type RoomKind,
   type RoomLayout,
+  type RoomSavedThreads,
   type RoomSettings,
   type RoomThreadFollows,
   type SavedRoomLayout,
@@ -88,6 +89,8 @@ import {
   type SidebarRoom,
   type SpecialMention,
   type ThemeName,
+  type ThreadSaveResult,
+  type ThreadUnreadResult,
   type User,
   type UserId,
   type UserStatus,
@@ -247,6 +250,8 @@ import {
   type SavedModel,
   type SavedRoomChange,
   type SavedSso,
+  type SavedThreadCursor,
+  type SavedThreadEntry,
   type SignInKept,
   type SignInClient,
   type StoredAgent,
@@ -262,6 +267,7 @@ import {
   type StoredPushSubscription,
   type StoredSession,
   type ThreadCursor,
+  type ThreadCounts,
   type ThreadFollow,
   type ThreadState,
   type Welcome,
@@ -2447,6 +2453,45 @@ export class Workspace extends DurableObject<Env> {
     return true;
   }
 
+  /** One page of the threads `credentials` saved for later in non-hidden rooms, newest saved first. */
+  async savedThreads(credentials: Credentials, cursor: SavedThreadCursor | null = null): Promise<{ threads: SavedThreadEntry[]; next: string | null } | null> {
+    const user = await this.authenticate(credentials);
+    return user && this.store.savedThreads(user.id, cursor);
+  }
+
+  /** All saved thread ids in `roomId` for `credentials`, "not found" if not a member, or null if signed out. */
+  async roomSavedThreads(credentials: Credentials, roomId: RoomId): Promise<RoomSavedThreads | "not found" | null> {
+    const user = await this.authenticate(credentials);
+    if (!user) return null;
+    return (await this.store.roomSavedThreads(user.id, roomId)) ?? "not found";
+  }
+
+  /** Saves or removes `threadId` in `roomId` for `credentials`, broadcasting `saved_threads.changed`. */
+  async setThreadSaved(credentials: Credentials, roomId: RoomId, threadId: string, saved: boolean): Promise<ThreadSaveResult | "not found" | null> {
+    const user = await this.authenticate(credentials);
+    if (!user) return null;
+    const result = await this.store.setThreadSaved(user.id, roomId, threadId, saved, new Date().toISOString());
+    if (!result) return "not found";
+    this.tell([user.id], { type: "saved_threads.changed", savedThreads: result.savedThreads, roomId, threadId, saved });
+    return { saved, savedThreads: result.savedThreads };
+  }
+
+  /** Manually marks `threadId` in `roomId` unread for `credentials`, broadcasting `thread.follow` and `threads.changed`. */
+  async markThreadUnread(
+    credentials: Credentials,
+    roomId: RoomId,
+    threadId: string,
+    target: { repliedAt: string; unreadAt: string; unreadMessageId: string },
+  ): Promise<ThreadUnreadResult | "not found" | null> {
+    const user = await this.authenticate(credentials);
+    if (!user) return null;
+    const result = await this.store.markThreadUnread(user.id, roomId, threadId, target.repliedAt, target.unreadAt, target.unreadMessageId);
+    if (!result) return "not found";
+    this.tell([user.id], { type: "thread.follow", roomId, threadId, following: true });
+    this.tell([user.id], { type: "threads.changed", ...result.counts });
+    return { unread: 1, unreadAt: target.unreadAt, unreadMessageId: target.unreadMessageId };
+  }
+
   /**
    * Invites into room `roomId`'s hang the people `userIds` names, as the room says `by`, who's in it,
    * does: each of them who's in the room, hears its @mentions of them or more and hasn't blocked `by` is
@@ -4412,7 +4457,7 @@ export class Workspace extends DurableObject<Env> {
   async sidebar(credentials: Credentials): Promise<Sidebar | null> {
     const user = await this.authenticate(credentials);
     if (!user) return null;
-    const [{ rooms, favorites, sharedOrder, sections, hangs, blocks, huddleSounds, invitationRoomId, openReports, unreadThreads, threadMentions, badgeUnreadThreads }, account] =
+    const [{ rooms, favorites, sharedOrder, sections, hangs, blocks, huddleSounds, invitationRoomId, openReports, unreadThreads, threadMentions, badgeUnreadThreads, savedThreads }, account] =
       await Promise.all([this.store.roomsFor(user.id), this.joinableAccount()]);
     const invited = invitationRoomId !== null && rooms.some((room) => room.id === invitationRoomId);
     const invitation = account && invited ? { roomId: invitationRoomId, joinCode: account.joinCode } : null;
@@ -4429,6 +4474,7 @@ export class Workspace extends DurableObject<Env> {
       ...(unreadThreads > 0 && { unreadThreads }),
       ...(threadMentions > 0 && { threadMentions }),
       ...(badgeUnreadThreads > 0 && { badgeUnreadThreads }),
+      ...(savedThreads > 0 && { savedThreads }),
     };
   }
 
@@ -4648,6 +4694,7 @@ export class Workspace extends DurableObject<Env> {
     this.tell([user.id], { type: "room.involvement", roomId, involvement: saved.involvement });
     if (saved.favorites) this.starsChanged(user.id, saved.favorites);
     await this.tellUnreadThreads(roomId, [user.id]);
+    await this.tellSavedThreads(roomId, [user.id]);
     return saved.involvement;
   }
 
@@ -4822,6 +4869,7 @@ export class Workspace extends DurableObject<Env> {
     if (change.direct) {
       this.tell([userId], { type: "room.involvement", roomId: change.direct.roomId, involvement: change.direct.involvement });
       await this.tellUnreadThreads(change.direct.roomId, [userId]);
+      await this.tellSavedThreads(change.direct.roomId, [userId]);
     }
     this.tell([userId], { type: "blocks.changed", blocks: change.blocks });
     return change;
@@ -4837,6 +4885,18 @@ export class Workspace extends DurableObject<Env> {
     const following = new Set(followerIds ?? (await this.store.unreadThreadFollowers(roomId)));
     const recounted = await this.store.unreadThreadsOf(userIds.filter((userId) => following.has(userId)));
     for (const [userId, counts] of recounted) this.tell([userId], { type: "threads.changed", ...counts });
+  }
+
+  /**
+   * Tells every tab of each of `userIds` who saved a thread in room `roomId`, as `saverIds` says when
+   * given, their updated saved-thread count, as hiding/showing a room, leaving it, pruning membership,
+   * or deleting it changes whether those saved threads count.
+   */
+  private async tellSavedThreads(roomId: RoomId, userIds: UserId[], saverIds?: UserId[]): Promise<void> {
+    if (userIds.length === 0) return;
+    const savers = new Set(saverIds ?? (await this.store.savedThreadUsers(roomId)));
+    const recounted = await this.store.savedThreadCountsOf(userIds.filter((userId) => savers.has(userId)));
+    for (const [userId, savedThreads] of recounted) this.tell([userId], { type: "saved_threads.changed", savedThreads });
   }
 
   /** Whether somebody has id `userId` whom `askerId` is told of: anyone but an AI agent only administrators' direct messages reach, unless they're one. */
@@ -6711,6 +6771,10 @@ export class Workspace extends DurableObject<Env> {
     if (saved.ranked) this.tell(saved.addedIds, { type: "rooms.reordered" });
     // Threads they followed there before count again, or stop counting.
     await this.tellUnreadThreads(roomId, [...saved.removedIds, ...saved.addedIds]);
+    if (saved.prunedSavedUserIds.length > 0) {
+      const recounted = await this.store.savedThreadCountsOf(saved.prunedSavedUserIds);
+      for (const [userId, savedThreads] of recounted) this.tell([userId], { type: "saved_threads.changed", savedThreads });
+    }
   }
 
   /**
@@ -6730,14 +6794,19 @@ export class Workspace extends DurableObject<Env> {
       if (found.canAdminister) return "can change";
       if (!(await this.store.anotherPersonInRoom(roomId, user.id))) return "last";
       const now = Date.now();
+      let deletedSaved = false;
       try {
-        await this.store.leaveRoom(roomId, user.id, CloseCode.Reconnect, now);
+        deletedSaved = await this.store.leaveRoom(roomId, user.id, CloseCode.Reconnect, now);
       } finally {
         // As when signing out: the database may have saved it, and so queued it, though its answer was lost.
         await this.revocationsQueued(now);
       }
       this.tell([user.id], { type: "room.gone", roomId });
       await this.tellUnreadThreads(roomId, [user.id]);
+      if (deletedSaved) {
+        const recounted = await this.store.savedThreadCountsOf([user.id]);
+        for (const [userId, savedThreads] of recounted) this.tell([userId], { type: "saved_threads.changed", savedThreads });
+      }
       return "left";
     });
   }
@@ -6782,8 +6851,8 @@ export class Workspace extends DurableObject<Env> {
       if (!found) return "not found";
       if (found.kind !== "direct" && !found.canAdminister) return "forbidden";
       const now = Date.now();
-      // Asked first, as deleting the room cascades its thread_follows rows.
-      const followerIds = await this.store.unreadThreadFollowers(roomId);
+      // Asked first, as deleting the room cascades its thread_follows and saved_threads rows.
+      const [followerIds, saverIds] = await Promise.all([this.store.unreadThreadFollowers(roomId), this.store.savedThreadUsers(roomId)]);
       let memberIds: UserId[];
       try {
         memberIds = await this.store.deleteRoom(roomId, CloseCode.NotFound, now, new Date(now).toISOString());
@@ -6793,6 +6862,7 @@ export class Workspace extends DurableObject<Env> {
       }
       this.tell(memberIds, { type: "room.gone", roomId });
       await this.tellUnreadThreads(roomId, memberIds, followerIds);
+      await this.tellSavedThreads(roomId, memberIds, saverIds);
       return "deleted";
     });
   }
@@ -6818,11 +6888,16 @@ export class Workspace extends DurableObject<Env> {
     // @here notifies those who are active, as presence has them now, which pushes and counts its mentions.
     const activeIds = events.some((event) => event.message?.notifies === "here") ? [...this.presence.active()] : [];
     const applied = await this.store.applyRoomEvents(roomId, events, viewerIds, pushing, guestSignIn(this.env), activeIds, this.notifyingIds());
-    const { marks, active, pushes, notifications, webhooks, asks, threads } = applied;
+    const { marks, active, pushes, notifications, webhooks, asks, threads, savedThreads } = applied;
     for (const [userId, mark] of marks) this.tell([userId], mark === null ? { type: "room.read", roomId } : { type: "room.unread", roomId, ...mark });
     for (const { threadId, userIds } of threads.followed) this.tell(userIds, { type: "thread.follow", roomId, threadId, following: true });
     for (const [userId, counts] of threads.counts) this.tell([userId], { type: "threads.changed", ...counts });
     if (threads.nudged.length > 0) this.tell(threads.nudged, { type: "threads.changed" });
+    for (const { threadId, userIds } of savedThreads.forgotten) {
+      for (const userId of userIds) {
+        this.tell([userId], { type: "saved_threads.changed", savedThreads: savedThreads.counts.get(userId) ?? 0, roomId, threadId, saved: false });
+      }
+    }
     if (active) this.tell(active.userIds, { type: "room.active", roomId, at: active.at });
     this.notify(notifications);
     return { pushes, webhooks, asks, blockedWords };

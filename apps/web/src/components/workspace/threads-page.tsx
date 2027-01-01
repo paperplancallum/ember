@@ -1,16 +1,17 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { HISTORY_PAGE_SIZE, MESSAGE_TOO_LONG, type FollowedThread, type Me, type Message, type RoomId, type SidebarRoom, type User } from "@ember/protocol";
+import { HISTORY_PAGE_SIZE, MESSAGE_TOO_LONG, type FollowedThread, type Me, type Message, type RoomId, type SidebarRoom, type ThreadUnreadResult, type User } from "@ember/protocol";
 import { writtenBody } from "@ember/richtext/dom";
-import { BellOff, CheckCircle, MessageText, MoreHoriz, NavArrowRight } from "@/components/icons/iconoir";
+import { BellOff, CheckCircle, Clock, Mail, MessageText, MoreHoriz, NavArrowRight } from "@/components/icons/iconoir";
 import { MainContent } from "@/components/main-content";
 import { PageLink } from "@/components/page-link";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useNameOf } from "@/hooks/use-directory";
 import { isTooLong, pendingMessage } from "@/hooks/use-room";
 import { roomPath, threadPath } from "@/hooks/use-route";
+import { saveThread, SavedThreadBusContext, threadSaveLabel } from "@/hooks/use-saved-threads";
 import { saveThreadFollow, ThreadFollowBusContext, UNFOLLOW_THREAD_LABEL } from "@/hooks/use-thread-follows";
 import { useTitle } from "@/hooks/use-title";
-import { ApiError, fetchThreadReplies, fetchThreads, isSignedOut, markAllThreadsRead, markThreadRead, postThreadReply } from "@/lib/api";
+import { ApiError, fetchThreadReplies, fetchThreads, isSignedOut, markAllThreadsRead, markThreadRead, markThreadUnread, postThreadReply } from "@/lib/api";
 import { roomName } from "@/lib/directs";
 import { isHidden } from "@/lib/involvement";
 import { timeline } from "@/lib/messages";
@@ -249,6 +250,7 @@ interface Props {
  */
 export function ThreadsPage({ me, rooms, unreadThreads = 0, changes, onFailed }: Props) {
   const followBus = useContext(ThreadFollowBusContext);
+  const savedBus = useContext(SavedThreadBusContext);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [threads, setThreads] = useState<FollowedThread[] | null>(null);
   const threadsRef = useRef<FollowedThread[] | null>(null);
@@ -258,6 +260,7 @@ export function ThreadsPage({ me, rooms, unreadThreads = 0, changes, onFailed }:
   const [markingAll, setMarkingAll] = useState(false);
   const [markedAll, setMarkedAll] = useState(false);
   const [bookmarks, setBookmarks] = useState<ReadonlyMap<string, UnreadBookmark>>(() => new Map());
+  const [suppressedAutoRead, setSuppressedAutoRead] = useState<ReadonlySet<string>>(() => new Set());
   const loaded = useRef(false);
   const loadedPagesRef = useRef(1);
   const loadedCountRef = useRef(0);
@@ -442,6 +445,16 @@ export function ThreadsPage({ me, rooms, unreadThreads = 0, changes, onFailed }:
     });
   }, [followBus]);
 
+  // Keep saved status on cards live when toggled from another tab, panel, or /later.
+  useEffect(() => {
+    return savedBus.listen(({ roomId, threadId, saved }) => {
+      const key = threadKey(roomId, threadId);
+      setThreads((current) =>
+        current ? current.map((thread) => (threadKey(thread.roomId, thread.parent.id) === key ? { ...thread, saved } : thread)) : current,
+      );
+    });
+  }, [savedBus]);
+
   const listed = useMemo(
     () =>
       threads === null
@@ -535,6 +548,46 @@ export function ThreadsPage({ me, rooms, unreadThreads = 0, changes, onFailed }:
     );
   }, []);
 
+  const handleMarkedUnread = useCallback(
+    (roomId: RoomId, threadId: string, result: ThreadUnreadResult) => {
+      const key = threadKey(roomId, threadId);
+      setSuppressedAutoRead((current) => {
+        if (current.has(key)) return current;
+        const updated = new Set(current);
+        updated.add(key);
+        return updated;
+      });
+      setBookmarks((current) => {
+        const updated = new Map(current);
+        updated.set(key, { unreadMessageId: result.unreadMessageId, unreadAt: result.unreadAt });
+        return updated;
+      });
+      setThreads((current) =>
+        current
+          ? current.map((thread) =>
+              thread.roomId === roomId && thread.parent.id === threadId
+                ? {
+                    ...thread,
+                    unread: result.unread,
+                    unreadAt: result.unreadAt,
+                    unreadMessageId: result.unreadMessageId,
+                    repliedAt: thread.repliedAt >= result.unreadAt ? thread.repliedAt : result.unreadAt,
+                  }
+                : thread,
+            )
+          : current,
+      );
+      followBus.hear({ roomId, threadId, following: true });
+    },
+    [followBus],
+  );
+
+  const handleSavedChanged = useCallback((roomId: RoomId, threadId: string, saved: boolean) => {
+    setThreads((current) =>
+      current ? current.map((thread) => (thread.roomId === roomId && thread.parent.id === threadId ? { ...thread, saved } : thread)) : current,
+    );
+  }, []);
+
   const handleUnfollowed = useCallback(
     (roomId: RoomId, threadId: string) => {
       const key = threadKey(roomId, threadId);
@@ -622,8 +675,11 @@ export function ThreadsPage({ me, rooms, unreadThreads = 0, changes, onFailed }:
                       thread={thread}
                       me={me}
                       bookmark={bookmarks.get(key) ?? null}
+                      autoReadSuppressed={suppressedAutoRead.has(key)}
                       scrollerRef={scrollerRef}
                       onMarkedRead={handleMarkedRead}
+                      onMarkedUnread={handleMarkedUnread}
+                      onSavedChanged={handleSavedChanged}
                       onUnfollowed={handleUnfollowed}
                       onEarlierLoaded={handleEarlierLoaded}
                       onComposerOpened={handleComposerOpened}
@@ -663,8 +719,11 @@ interface CardProps {
   thread: FollowedThread;
   me: Me;
   bookmark: UnreadBookmark | null;
+  autoReadSuppressed: boolean;
   scrollerRef: RefObject<HTMLDivElement | null>;
   onMarkedRead: (roomId: RoomId, threadId: string, upTo: string) => void;
+  onMarkedUnread: (roomId: RoomId, threadId: string, result: ThreadUnreadResult) => void;
+  onSavedChanged: (roomId: RoomId, threadId: string, saved: boolean) => void;
   onUnfollowed: (roomId: RoomId, threadId: string) => void;
   onEarlierLoaded: (roomId: RoomId, threadId: string, messages: Message[], hasMore: boolean) => void;
   onComposerOpened: (roomId: RoomId, threadId: string) => void;
@@ -682,8 +741,11 @@ function ThreadCard({
   thread,
   me,
   bookmark,
+  autoReadSuppressed,
   scrollerRef,
   onMarkedRead,
+  onMarkedUnread,
+  onSavedChanged,
   onUnfollowed,
   onEarlierLoaded,
   onComposerOpened,
@@ -692,10 +754,12 @@ function ThreadCard({
 }: CardProps) {
   const nameOf = useNameOf();
   const followBus = useContext(ThreadFollowBusContext);
+  const savedBus = useContext(SavedThreadBusContext);
   const name = roomName(room, me.id, nameOf);
   const direct = room.kind === "direct";
   const place: ThreadPlace = { roomName: name, direct };
   const { parent, replies, hasMore, unread, repliedAt } = thread;
+  const saved = thread.saved === true;
 
   const readMarkerRef = useRef<HTMLDivElement>(null);
   const [composerOpen, setComposerOpen] = useState(false);
@@ -744,7 +808,7 @@ function ThreadCard({
 
   // Auto-mark-read after ~1.5s continuous dwell with the replies' end visible, sending upTo: repliedAt.
   useEffect(() => {
-    if (unread <= 0 || !intersecting || !tabVisible || lastMarkedRef.current === repliedAt) return;
+    if (autoReadSuppressed || unread <= 0 || !intersecting || !tabVisible || lastMarkedRef.current === repliedAt) return;
     const timer = setTimeout(() => {
       if (document.visibilityState !== "visible") return;
       lastMarkedRef.current = repliedAt;
@@ -760,7 +824,7 @@ function ThreadCard({
       );
     }, READ_DWELL_MS);
     return () => clearTimeout(timer);
-  }, [unread, intersecting, tabVisible, repliedAt, room.id, parent.id, onMarkedRead, onFailed]);
+  }, [autoReadSuppressed, unread, intersecting, tabVisible, repliedAt, room.id, parent.id, onMarkedRead, onFailed]);
 
   const handleMarkReadNow = async () => {
     lastMarkedRef.current = repliedAt;
@@ -769,6 +833,27 @@ function ThreadCard({
       if (!unmounted.current) onMarkedRead(room.id, parent.id, repliedAt);
     } catch (error) {
       lastMarkedRef.current = null;
+      if (!unmounted.current) onFailed(error);
+    }
+  };
+
+  const handleMarkUnread = async () => {
+    try {
+      const result = await markThreadUnread(room.id, parent.id);
+      lastMarkedRef.current = null;
+      if (!unmounted.current) onMarkedUnread(room.id, parent.id, result);
+    } catch (error) {
+      if (!unmounted.current) onFailed(error);
+    }
+  };
+
+  const handleToggleSaved = async () => {
+    try {
+      const nextSaved = await saveThread(savedBus, room.id, parent.id, !saved);
+      if (nextSaved === null) return;
+      if (!unmounted.current) onSavedChanged(room.id, parent.id, nextSaved);
+      savedBus.hear({ roomId: room.id, threadId: parent.id, saved: nextSaved });
+    } catch (error) {
       if (!unmounted.current) onFailed(error);
     }
   };
@@ -902,13 +987,30 @@ function ThreadCard({
               <MoreHoriz className="size-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-0 rounded-[11px] bg-background p-1 shadow-[0_8px_24px_var(--color-menu-shadow)]">
-              {unread > 0 && (
+              {unread > 0 ? (
                 <DropdownMenuItem
                   onSelect={() => void handleMarkReadNow()}
                   className="min-h-8 cursor-pointer gap-2.5 rounded-[6px] px-2 text-sm whitespace-nowrap text-message-ink focus:bg-hover touch:min-h-11"
                 >
                   <CheckCircle className="size-4 shrink-0" />
                   Mark as read
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem
+                  onSelect={() => void handleMarkUnread()}
+                  className="min-h-8 cursor-pointer gap-2.5 rounded-[6px] px-2 text-sm whitespace-nowrap text-message-ink focus:bg-hover touch:min-h-11"
+                >
+                  <Mail className="size-4 shrink-0" />
+                  Mark unread
+                </DropdownMenuItem>
+              )}
+              {(!parent.deleted || saved) && (
+                <DropdownMenuItem
+                  onSelect={() => void handleToggleSaved()}
+                  className="min-h-8 cursor-pointer gap-2.5 rounded-[6px] px-2 text-sm whitespace-nowrap text-message-ink focus:bg-hover touch:min-h-11"
+                >
+                  {saved ? <CheckCircle className="size-4 shrink-0" /> : <Clock className="size-4 shrink-0" />}
+                  {threadSaveLabel(saved)}
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem

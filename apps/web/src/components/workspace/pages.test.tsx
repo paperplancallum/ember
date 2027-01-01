@@ -22,6 +22,7 @@ const ANSWERS: Record<string, () => Response> = {
   "GET /api/users/me/profile": () => Response.json({ profile: adasProfile }),
   "GET /api/huddles": () => Response.json({ huddles: [] }),
   "GET /api/threads": () => Response.json({ threads: [], next: null }),
+  "GET /api/saved-threads": () => Response.json({ threads: [], next: null }),
 };
 
 /** A socket that never connects: these tests are about the pages around the rooms. */
@@ -129,6 +130,13 @@ describe("Workspace layout", () => {
     show("/threads");
     expect(screen.getByRole("heading", { level: 1, name: "Threads" })).toBeInTheDocument();
     expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+  });
+
+  it("loads the Later page ahead at its address too", async () => {
+    const { show, loadPageAhead } = await freshWorkspace();
+    await loadPageAhead("/later");
+    show("/later");
+    expect(await screen.findByRole("heading", { level: 1, name: "Later" })).toBeInTheDocument();
   });
 
   it("loads nothing ahead for a room's address", async () => {

@@ -233,7 +233,8 @@ export type SidebarChange =
   | { type: "invitation dismissed" }
   | { type: "hang sounds"; sounds: HangSounds }
   | { type: "reports"; open: number }
-  | { type: "threads"; unread?: number; mentions?: number; badgeUnread?: number };
+  | { type: "threads"; unread?: number; mentions?: number; badgeUnread?: number }
+  | { type: "savedThreads"; count: number };
 
 /**
  * Someone's rooms: the server's list, once it arrives, with the changes made since it was asked for,
@@ -322,6 +323,10 @@ function changed(list: Sidebar, change: SidebarChange): Sidebar {
         ...(nextMentions ? { threadMentions: nextMentions } : {}),
         ...(nextBadge ? { badgeUnreadThreads: nextBadge } : {}),
       };
+    }
+    case "savedThreads": {
+      const { savedThreads: _, ...rest } = list;
+      return change.count > 0 ? { ...rest, savedThreads: change.count } : rest;
     }
   }
 }

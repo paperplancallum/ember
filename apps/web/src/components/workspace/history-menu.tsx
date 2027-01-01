@@ -51,6 +51,8 @@ function placeOf(visit: Visit, me: Me, rooms: readonly Room[], people: People, n
       return { ...visit, label: "Hangs", mark: <Headset className="size-[18px]" /> };
     case "threads":
       return { ...visit, label: "Threads", mark: <MessageText className="size-[18px]" /> };
+    case "later":
+      return { ...visit, label: "Later", mark: <Clock className="size-[18px]" /> };
     default:
       return null;
   }

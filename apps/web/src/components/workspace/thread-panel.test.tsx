@@ -3,6 +3,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoomFrames } from "@/hooks/use-room";
+import { SavedThreadBusContext, savedThreadBus } from "@/hooks/use-saved-threads";
 import { ThreadFollowBusContext, threadFollowBus } from "@/hooks/use-thread-follows";
 import { PageGrid } from "./page-grid";
 import { ThreadPanel } from "./thread-panel";
@@ -278,5 +279,67 @@ describe("Threads", () => {
     expect(await screen.findByRole("menuitem", { name: "Turn off notifications for replies" })).toBeInTheDocument();
     expect(heard).toHaveBeenCalledExactlyOnceWith({ roomId: "general", threadId: "m1", following: true });
     vi.restoreAllMocks();
+  });
+
+  it("toggles Save for later / Remove from Later from the header Thread options menu and syncs via saved bus", async () => {
+    const calls: Array<{ url: string; method?: string; body: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: String(input), method: init?.method, body });
+      return Response.json({ saved: (body as { saved: boolean }).saved, savedThreads: (body as { saved: boolean }).saved ? 1 : 0 });
+    });
+    const bus = savedThreadBus();
+    const room = roomFrames();
+    render(
+      <SavedThreadBusContext value={bus}>
+        <ThreadPanel room={general} name="general" me={ada} parentId="m1" frames={room.frames} status="open" offline={false} deleted={false} roomNotice={null} onDismissRoomNotice={() => {}} />
+      </SavedThreadBusContext>,
+    );
+    const user = userEvent.setup();
+    room.receive({ type: "thread.opened", parentId: "m1", parent, messages: [reply("I do")], hasMore: false, following: true, saved: false });
+
+    const options = screen.getByRole("button", { name: "Thread options" });
+    await user.click(options);
+    await user.click(await screen.findByRole("menuitem", { name: "Save for later" }));
+    expect(calls).toEqual([{ url: "/api/rooms/general/threads/m1/save", method: "PUT", body: { saved: true } }]);
+
+    await user.click(options);
+    expect(await screen.findByRole("menuitem", { name: "Remove from Later" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Live bus update from another tab updates the menu immediately.
+    act(() => bus.hear({ roomId: "general", threadId: "m1", saved: false }));
+    await user.click(options);
+    expect(await screen.findByRole("menuitem", { name: "Save for later" })).toBeInTheDocument();
+    vi.restoreAllMocks();
+  });
+
+  it("marks a thread unread from Thread options and closes the panel", async () => {
+    history.replaceState(null, "", "/rooms/general/threads/m1");
+    const calls: Array<{ url: string; method?: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      calls.push({ url: String(input), method: init?.method });
+      return Response.json({ unread: 1, unreadAt: "2026-10-12T10:05:00.000Z", unreadMessageId: "r-I do" });
+    });
+    const bus = threadFollowBus();
+    const heard = vi.fn();
+    bus.listen(heard);
+    const room = roomFrames();
+    render(
+      <ThreadFollowBusContext value={bus}>
+        <ThreadPanel room={general} name="general" me={ada} parentId="m1" frames={room.frames} status="open" offline={false} deleted={false} roomNotice={null} onDismissRoomNotice={() => {}} />
+      </ThreadFollowBusContext>,
+    );
+    const user = userEvent.setup();
+    room.receive({ type: "thread.opened", parentId: "m1", parent, messages: [reply("I do")], hasMore: false, following: false, saved: false });
+
+    await user.click(screen.getByRole("button", { name: "Thread options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Mark unread" }));
+
+    expect(calls).toEqual([{ url: "/api/rooms/general/threads/m1/unread", method: "POST" }]);
+    expect(heard).toHaveBeenCalledExactlyOnceWith({ roomId: "general", threadId: "m1", following: true });
+    expect(location.pathname).toBe("/rooms/general");
+    vi.restoreAllMocks();
+    history.replaceState(null, "", "/");
   });
 });
