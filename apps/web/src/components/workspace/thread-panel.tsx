@@ -1,15 +1,17 @@
 import { useCallback, useContext, useEffect, useEffectEvent, useMemo, useRef, type ReactNode } from "react";
 import type { Me, Message, Room } from "@ember/protocol";
-import { ArrowLeft, Bell, BellOff, ChatBubbleEmpty, MoreHoriz, Xmark } from "@/components/icons/iconoir";
+import { ArrowLeft, Bell, BellOff, ChatBubbleEmpty, CheckCircle, Clock, Mail, MoreHoriz, Xmark } from "@/components/icons/iconoir";
 import { RoomIcon } from "@/components/icons/room-icon";
 import { PageLink } from "@/components/page-link";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useGivingBack } from "@/hooks/use-giving-back";
 import { useMessageEditors } from "@/hooks/use-message-editors";
 import type { RoomFrames } from "@/hooks/use-room";
-import { roomPath, useVisit } from "@/hooks/use-route";
+import { navigate, roomPath, useVisit } from "@/hooks/use-route";
+import { saveThread, SavedThreadBusContext, SavedThreadsContext, threadSaveLabel, type SavedThreadsActions } from "@/hooks/use-saved-threads";
 import { useThread } from "@/hooks/use-thread";
 import { saveThreadFollow, ThreadFollowBusContext, ThreadFollowContext, threadFollowLabel, type ThreadFollowActions } from "@/hooks/use-thread-follows";
+import { markThreadUnread } from "@/lib/api";
 import { isPending, type ConnectionStatus } from "@/lib/room-state";
 import type { CommandRunner, SlashCommand } from "@/lib/slash-commands";
 import { cn } from "@/lib/utils";
@@ -59,6 +61,8 @@ export function ThreadPanel({ room, name, me, parentId, replyId, frames, status,
   const thread = useThread(room.id, frames, status, offline, me, parentId, replyId);
   const followBus = useContext(ThreadFollowBusContext);
   const roomFollows = useContext(ThreadFollowContext);
+  const savedBus = useContext(SavedThreadBusContext);
+  const roomSaved = useContext(SavedThreadsContext);
   // From 1180px wide the page's grid gives it a column of its own.
   useInPageGrid("thread");
 
@@ -75,20 +79,45 @@ export function ThreadPanel({ room, name, me, parentId, replyId, frames, status,
 
   const { parent } = thread.state;
   const following = thread.state.following ?? (parent && roomFollows ? roomFollows.isFollowing(parent) : undefined);
+  const saved = thread.state.saved ?? (parent && roomSaved ? roomSaved.isSaved(parentId) : undefined);
 
   const toggleFollow = useCallback(
     async (next: boolean) => {
       try {
-        const saved = await saveThreadFollow(followBus, room.id, parentId, next);
-        if (saved === null) return;
-        thread.setFollowing(saved);
-        followBus.hear({ roomId: room.id, threadId: parentId, following: saved });
+        const savedFollow = await saveThreadFollow(followBus, room.id, parentId, next);
+        if (savedFollow === null) return;
+        thread.setFollowing(savedFollow);
+        followBus.hear({ roomId: room.id, threadId: parentId, following: savedFollow });
       } catch (error) {
         onFailed?.(error);
       }
     },
     [room.id, parentId, thread, followBus, onFailed],
   );
+
+  const toggleSave = useCallback(
+    async (next: boolean) => {
+      try {
+        const savedState = await saveThread(savedBus, room.id, parentId, next);
+        if (savedState === null) return;
+        thread.setSaved(savedState);
+        savedBus.hear({ roomId: room.id, threadId: parentId, saved: savedState });
+      } catch (error) {
+        onFailed?.(error);
+      }
+    },
+    [room.id, parentId, thread, savedBus, onFailed],
+  );
+
+  const handleMarkUnread = useCallback(async () => {
+    try {
+      await markThreadUnread(room.id, parentId);
+      followBus.hear({ roomId: room.id, threadId: parentId, following: true });
+      navigate(roomPath(room.id));
+    } catch (error) {
+      onFailed?.(error);
+    }
+  }, [room.id, parentId, followBus, onFailed]);
 
   const panelFollows = useMemo<ThreadFollowActions | null>(
     () =>
@@ -101,8 +130,22 @@ export function ThreadPanel({ room, name, me, parentId, replyId, frames, status,
     [following, toggleFollow],
   );
 
-  // Tombstoned parents can still be unfollowed from the header menu while followed, but can't be newly followed.
+  const panelSaved = useMemo<SavedThreadsActions | null>(
+    () =>
+      saved === undefined
+        ? null
+        : {
+            isSaved: () => saved,
+            setSaved: (_id, next) => toggleSave(next),
+          },
+    [saved, toggleSave],
+  );
+
+  // Tombstoned parents can still be unfollowed/unsaved from the header menu while followed/saved, but can't be newly followed/saved.
   const canToggleFollow = parent !== null && parent !== undefined && !deleted && following !== undefined && (!parent.deleted || following);
+  const canToggleSave = parent !== null && parent !== undefined && !deleted && saved !== undefined && (!parent.deleted || saved);
+  const canMarkUnread = parent !== null && parent !== undefined && !deleted && (!parent.deleted || (parent.thread?.count ?? 0) > 0);
+  const hasOptions = canToggleFollow || canToggleSave || canMarkUnread;
 
   const back = roomPath(room.id);
 
@@ -134,7 +177,7 @@ export function ThreadPanel({ room, name, me, parentId, replyId, frames, status,
           </span>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          {canToggleFollow && (
+          {hasOptions && (
             <DropdownMenu>
               <DropdownMenuTrigger
                 aria-label="Thread options"
@@ -143,13 +186,33 @@ export function ThreadPanel({ room, name, me, parentId, replyId, frames, status,
                 <MoreHoriz className="size-5" />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="min-w-0 rounded-[11px] bg-background p-1 shadow-[0_8px_24px_var(--color-menu-shadow)]">
-                <DropdownMenuItem
-                  onSelect={() => void toggleFollow(!following)}
-                  className="min-h-8 cursor-pointer gap-2.5 rounded-[6px] px-2 text-sm whitespace-nowrap text-message-ink focus:bg-hover touch:min-h-11"
-                >
-                  {following ? <BellOff className="size-4 shrink-0" /> : <Bell className="size-4 shrink-0" />}
-                  {threadFollowLabel(following)}
-                </DropdownMenuItem>
+                {canToggleFollow && (
+                  <DropdownMenuItem
+                    onSelect={() => void toggleFollow(!following)}
+                    className="min-h-8 cursor-pointer gap-2.5 rounded-[6px] px-2 text-sm whitespace-nowrap text-message-ink focus:bg-hover touch:min-h-11"
+                  >
+                    {following ? <BellOff className="size-4 shrink-0" /> : <Bell className="size-4 shrink-0" />}
+                    {threadFollowLabel(following)}
+                  </DropdownMenuItem>
+                )}
+                {canToggleSave && (
+                  <DropdownMenuItem
+                    onSelect={() => void toggleSave(!saved)}
+                    className="min-h-8 cursor-pointer gap-2.5 rounded-[6px] px-2 text-sm whitespace-nowrap text-message-ink focus:bg-hover touch:min-h-11"
+                  >
+                    {saved ? <CheckCircle className="size-4 shrink-0" /> : <Clock className="size-4 shrink-0" />}
+                    {threadSaveLabel(saved)}
+                  </DropdownMenuItem>
+                )}
+                {canMarkUnread && (
+                  <DropdownMenuItem
+                    onSelect={() => void handleMarkUnread()}
+                    className="min-h-8 cursor-pointer gap-2.5 rounded-[6px] px-2 text-sm whitespace-nowrap text-message-ink focus:bg-hover touch:min-h-11"
+                  >
+                    <Mail className="size-4 shrink-0" />
+                    Mark unread
+                  </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -166,19 +229,21 @@ export function ThreadPanel({ room, name, me, parentId, replyId, frames, status,
       {/* What a theme sets as the card on phones, under the header on its frame. */}
       <div data-thread-body className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ThreadFollowContext value={panelFollows}>
-          <ThreadReplies
-            room={room}
-            name={name}
-            me={me}
-            thread={thread}
-            offline={offline}
-            deleted={deleted}
-            roomNotice={roomNotice}
-            onDismissRoomNotice={onDismissRoomNotice}
-            commands={commands}
-            onCommand={onCommand}
-            scheduling={scheduling}
-          />
+          <SavedThreadsContext value={panelSaved}>
+            <ThreadReplies
+              room={room}
+              name={name}
+              me={me}
+              thread={thread}
+              offline={offline}
+              deleted={deleted}
+              roomNotice={roomNotice}
+              onDismissRoomNotice={onDismissRoomNotice}
+              commands={commands}
+              onCommand={onCommand}
+              scheduling={scheduling}
+            />
+          </SavedThreadsContext>
         </ThreadFollowContext>
       </div>
     </aside>

@@ -91,6 +91,7 @@ import {
   parseThreadFollowBody,
   parseThreadReadBody,
   parseThreadReplyBody,
+  parseThreadSaveBody,
   usernameFrom,
   usernameOf,
   websiteLabelOf,
@@ -316,6 +317,14 @@ describe("Threads", () => {
     }
   });
 
+  it("parses a thread save change, requiring a boolean saved flag", () => {
+    expect(parseThreadSaveBody({ saved: true })).toEqual({ saved: true });
+    expect(parseThreadSaveBody({ saved: false, extra: 1 })).toEqual({ saved: false });
+    for (const bad of [null, undefined, [], true, {}, { saved: "true" }, { saved: 1 }, { saved: null }]) {
+      expect(typeof parseThreadSaveBody(bad), JSON.stringify(bad)).toBe("string");
+    }
+  });
+
   it("parses a thread read body, taking an empty or missing body, or an ISO upTo timestamp", () => {
     expect(parseThreadReadBody(undefined)).toEqual({});
     expect(parseThreadReadBody(null)).toEqual({});
@@ -348,6 +357,7 @@ describe("Threads", () => {
       messages: [],
       hasMore: false,
       following: true,
+      saved: true,
       unreadAt: "2026-12-04T19:00:00.000Z",
       unreadMessageId: "r2",
     };

@@ -1344,6 +1344,28 @@ describe("Threads updates", () => {
     expect(result.current.threadsHeard).toBe(initialHeard + 3);
   });
 
+  it("tracks savedThreads from saved_threads.changed, advances savedThreadsHeard, and notifies savedThreadsBus", async () => {
+    const { result } = await showSidebar();
+    socket().connect();
+    await settle();
+    const initialHeard = result.current.savedThreadsHeard;
+    const busEvents: unknown[] = [];
+    result.current.savedThreadsBus.listen((change) => busEvents.push(change));
+
+    socket().receive({ type: "saved_threads.changed", savedThreads: 2, roomId: "r1", threadId: "m1", saved: true });
+    expect(result.current.list?.savedThreads).toBe(2);
+    expect(result.current.savedThreadsHeard).toBe(initialHeard + 1);
+    expect(busEvents).toEqual([{ roomId: "r1", threadId: "m1", saved: true }]);
+
+    socket().receive({ type: "saved_threads.changed", savedThreads: 0, roomId: "r1", threadId: "m1", saved: false });
+    expect(result.current.list?.savedThreads).toBeUndefined();
+    expect(result.current.savedThreadsHeard).toBe(initialHeard + 2);
+    expect(busEvents).toEqual([
+      { roomId: "r1", threadId: "m1", saved: true },
+      { roomId: "r1", threadId: "m1", saved: false },
+    ]);
+  });
+
   it("advances threadsHeard inside refresh() on reconnect and >60s hidden-tab reload even when /api/sidebar answers 304 (Greptile P1 #3)", async () => {
     const { result } = await showSidebar();
     socket().connect();

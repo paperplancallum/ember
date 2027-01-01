@@ -14,14 +14,16 @@ export interface ThreadState {
   openingAt?: string;
   /** Whether this person follows the thread, as `thread.opened` said, kept live by `thread.follow` and toggling. */
   following?: boolean;
+  /** Whether this person saved the thread for later, as `thread.opened` said, kept live by `saved_threads.changed` and toggling. */
+  saved?: boolean;
   /** When the thread was marked unread as of when it first opened, kept while the panel stays open. */
   unreadAt: string | null;
   /** The first unread reply's id as of when the thread first opened, for the red New line, kept while the panel stays open. */
   unreadMessageId: string | null;
 }
 
-/** What changes a thread: what changes a room's timeline, going to a reply, and follow-state updates. */
-export type ThreadAction = RoomAction | { type: "open-at"; replyId: string } | { type: "following"; following: boolean };
+/** What changes a thread: what changes a room's timeline, going to a reply, and follow/save-state updates. */
+export type ThreadAction = RoomAction | { type: "open-at"; replyId: string } | { type: "following"; following: boolean } | { type: "saved"; saved: boolean };
 
 /** A thread's replies keep everything they load: the thread only pages back, so its newest are always there. */
 const NO_REPLIES: RoomState = { ...initialRoomState, keepsAll: true };
@@ -72,6 +74,7 @@ export function threadReducer(state: ThreadState, action: ThreadAction): ThreadS
   if (action.type === "reset") return initialThreadState({ parentId: state.parentId });
   if (action.type === "open-at") return opening({ ...state, openingAt: action.replyId });
   if (action.type === "following") return state.following === action.following ? state : { ...state, following: action.following };
+  if (action.type === "saved") return state.saved === action.saved ? state : { ...state, saved: action.saved };
   // Going to its end, the thread stops going to the reply a permalink named.
   if (action.type === "focus") {
     const { openingAt: _, ...rest } = state;
@@ -85,15 +88,17 @@ export function threadReducer(state: ThreadState, action: ThreadAction): ThreadS
     case "thread.opened": {
       if (frame.parentId !== parentId) return state;
       const following = frame.following !== undefined ? frame.following : state.following;
+      const saved = frame.saved !== undefined ? frame.saved : state.saved;
       // The first time it opens, the thread goes to the reply its permalink names, or else to its end, and
       // keeps the unread bookmark for the lifetime of this open panel. Each time after, as the room lets the
-      // page in again, the reader keeps their place and bookmark, while picking up any follow change.
-      if (state.replies.connections > 0) return opening({ ...state, parent: frame.parent, following, replies: reopened(state.replies, frame) });
+      // page in again, the reader keeps their place and bookmark, while picking up any follow/save change.
+      if (state.replies.connections > 0) return opening({ ...state, parent: frame.parent, following, saved, replies: reopened(state.replies, frame) });
       const page = { messages: frame.messages, hasMore: frame.hasMore, hasNewer: false, around: null };
       return opening({
         ...state,
         parent: frame.parent,
         following,
+        saved,
         unreadAt: frame.unreadAt ?? null,
         unreadMessageId: frame.unreadMessageId ?? null,
         replies: welcomed(state.replies, page, [], frame.ephemeral),

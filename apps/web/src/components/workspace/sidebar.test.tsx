@@ -523,9 +523,10 @@ describe("Threads, over the rooms", () => {
 
   afterEach(() => history.replaceState(null, "", "/"));
 
-  it("sits flush above Hangs with data-item, MessageText icon, and goes to /threads", async () => {
+  it("sits flush above Later and Hangs with data-item, MessageText icon, and goes to /threads", async () => {
     renderSidebar({}, WITH_HANGS);
     const row = threadsRow()!;
+    const later = screen.getByRole("link", { name: /^Later/ });
     const hangs = screen.getByRole("link", { name: /^Hangs/ });
     expect(row).toHaveAttribute("href", "/threads");
     expect(row).toHaveAttribute("data-item");
@@ -534,9 +535,10 @@ describe("Threads, over the rooms", () => {
     expect(row).not.toHaveAttribute("aria-current");
     expect(row).not.toHaveClass("font-[650]");
     expect(row).toHaveClass("min-h-7", "text-[15px]", "touch:min-h-11");
-    // Grouped flush above Hangs in a flex-col container between Search and Rooms.
+    // Grouped flush above Later and Hangs in a flex-col container between Search and Rooms.
     expect(row.parentElement).toHaveClass("flex", "flex-col");
-    expect(row.nextElementSibling).toBe(hangs);
+    expect(row.nextElementSibling).toBe(later);
+    expect(later.nextElementSibling).toBe(hangs);
     expect(row.parentElement?.previousElementSibling).toBe(screen.getByRole("button", { name: "Search Ember" }));
     expect(row.parentElement?.nextElementSibling).toBe(screen.getByRole("region", { name: "Rooms" }));
 
@@ -582,6 +584,52 @@ describe("Threads, over the rooms", () => {
   });
 });
 
+describe("Later, between Threads and Hangs", () => {
+  const WITH_HANGS: Account = { ...EMBER, huddles: true };
+  const laterRow = () => screen.queryByRole("link", { name: /^Later/ });
+
+  afterEach(() => history.replaceState(null, "", "/"));
+
+  it("sits right under Threads and above Hangs with Clock icon, linking to /later", async () => {
+    renderSidebar({}, WITH_HANGS);
+    const row = laterRow()!;
+    expect(row).toHaveAttribute("href", "/later");
+    expect(row).toHaveAttribute("data-item");
+    expect(row).toHaveAccessibleName("Later");
+    expect(row.querySelector("svg")).toHaveClass("iconoir-clock", "text-muted-foreground");
+    expect(row.previousElementSibling).toBe(screen.getByRole("link", { name: "Threads" }));
+    expect(row.nextElementSibling).toBe(screen.getByRole("link", { name: "Hangs" }));
+    expect(row.querySelector(".rounded-full")).toBeNull();
+
+    await userEvent.click(row);
+    expect(location.pathname).toBe("/later");
+  });
+
+  it("shows a count pill when savedThreads > 0 and caps at 99+", () => {
+    const { rerender } = renderSidebar({ savedThreads: 3 });
+    const row = laterRow()!;
+    expect(row).toHaveAccessibleName("Later, 3 saved");
+    const pill = within(row).getByText("3");
+    expect(pill).toHaveAttribute("aria-hidden", "true");
+    expect(pill).toHaveClass("ml-auto", "rounded-full", "bg-foreground/8", "text-message-muted", "tabular-nums");
+
+    rerender({ savedThreads: 120 });
+    expect(laterRow()).toHaveAccessibleName("Later, 120 saved");
+    expect(within(laterRow()!).getByText("99+")).toBeInTheDocument();
+
+    rerender({ savedThreads: 0 });
+    expect(laterRow()).toHaveAccessibleName("Later");
+    expect(laterRow()!.querySelector(".rounded-full")).toBeNull();
+  });
+
+  it("is marked as current page while on /later and hidden during Activity filter", () => {
+    const { rerender } = renderSidebar({ onLater: true });
+    expect(laterRow()).toHaveAttribute("aria-current", "page");
+    rerender({ onLater: false, unreadOnly: true });
+    expect(laterRow()).toBeNull();
+  });
+});
+
 describe("Hangs, over the rooms", () => {
   const WITH_HANGS: Account = { ...EMBER, huddles: true };
   /** A hang with Grace in it. */
@@ -597,8 +645,8 @@ describe("Hangs, over the rooms", () => {
     expect(row).toHaveAccessibleName("Hangs");
     expect(row.querySelector("svg")).toHaveClass("iconoir-headset", "text-muted-foreground");
     expect(row).not.toHaveAttribute("aria-current");
-    // Flush under Threads, in the top nav group between the drawer's search field and Rooms.
-    expect(row.previousElementSibling).toBe(screen.getByRole("link", { name: "Threads" }));
+    // Flush under Later (and Threads), in the top nav group between the drawer's search field and Rooms.
+    expect(row.previousElementSibling).toBe(screen.getByRole("link", { name: "Later" }));
     expect(row.parentElement?.previousElementSibling).toBe(screen.getByRole("button", { name: "Search Ember" }));
     expect(row.parentElement?.previousElementSibling?.previousElementSibling?.tagName).toBe("HGROUP");
     expect(row.parentElement?.nextElementSibling).toBe(screen.getByRole("region", { name: "Rooms" }));

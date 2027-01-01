@@ -68,6 +68,7 @@ import {
   parseThreadFollowBody,
   parseThreadReadBody,
   parseThreadReplyBody,
+  parseThreadSaveBody,
   parseTurnstileKeysChange,
   PROFILE_PATH,
   SIGN_IN_LIMITED,
@@ -104,9 +105,12 @@ import {
   type ProfileAnswer,
   type ReleaseCheck,
   type RoomId,
+  type RoomSavedThreads,
   type RoomSettings,
   type RoomThreadFollows,
   type SavedRoomLayout,
+  type SavedThread,
+  type SavedThreads,
   type Section,
   type SectionId,
   type SendingDomainCheck,
@@ -116,6 +120,8 @@ import {
   type StartedDirect,
   type ThreadRepliesPage,
   type ThreadReplyCreated,
+  type ThreadSaveResult,
+  type ThreadUnreadResult,
   type TurnstileSettings,
   type UserId,
   type WorkspaceSettings,
@@ -266,7 +272,7 @@ import {
   type SignInElsewhere,
   type YourProfile,
 } from "./workspace";
-import { parseThreadCursor } from "./workspace-store";
+import { parseSavedThreadCursor, parseThreadCursor } from "./workspace-store";
 
 export { AppConnector } from "./apps/connector";
 export { OutsideAi } from "./outside/endpoint";
@@ -1301,7 +1307,7 @@ async function followedThreads(request: Request, env: Env): Promise<Response> {
   const page = await workspace(env).followedThreads(credentials, cursor);
   if (!page) return problem(401, "Not signed in");
   if (page.threads.length === 0) return json({ threads: [], next: page.next } satisfies FollowedThreads, { headers: { "Cache-Control": "no-store" } });
-  const wanted = page.threads.map(({ roomId, threadId, unread }) => ({ roomId, threadId, replyLimit: threadCardReplyLimit(unread) }));
+  const wanted = page.threads.map(({ roomId, threadId, unread }) => ({ roomId, threadId, replyLimit: threadCardReplyLimit(unread), includeEmpty: unread > 0 }));
   const db = sharedDb(env);
   let snapshots: Map<string, ThreadSnapshot>;
   if (db) {
@@ -1311,7 +1317,7 @@ async function followedThreads(request: Request, env: Env): Promise<Response> {
     await eachAtMost([...Map.groupBy(wanted, ({ roomId }) => roomId)], ROOMS_AT_ONCE, async ([roomId, inRoom]) => {
       const loaded = await env.CHAT_ROOM.getByName(roomId).threadsWithReplies(
         roomId,
-        inRoom.map(({ threadId, replyLimit }) => ({ threadId, replyLimit })),
+        inRoom.map(({ threadId, replyLimit, includeEmpty }) => ({ threadId, replyLimit, includeEmpty })),
       );
       for (const { threadId, ...snapshot } of loaded) snapshots.set(`${roomId}:${threadId}`, snapshot);
     });
@@ -1330,9 +1336,102 @@ async function followedThreads(request: Request, env: Env): Promise<Response> {
       unreadAt: follow.unreadAt,
       unreadMessageId: follow.unreadMessageId,
       repliedAt: follow.repliedAt,
+      ...(follow.saved && { saved: true }),
     });
   }
   return json({ threads, next: page.next } satisfies FollowedThreads, { headers: { "Cache-Control": "no-store" } });
+}
+
+/** `GET /api/saved-threads` (optional `?cursor=...`): saved threads in non-hidden rooms, newest saved first. */
+async function savedThreads(request: Request, env: Env): Promise<Response> {
+  const credentials = await credentialsOf(request, env);
+  if (!credentials) return problem(401, "Not signed in");
+  const rawCursor = present(urlOf(request).searchParams.get("cursor"));
+  const cursor = rawCursor === undefined ? null : parseSavedThreadCursor(rawCursor);
+  if (rawCursor !== undefined && cursor === null) return problem(400, "Invalid cursor");
+  const page = await workspace(env).savedThreads(credentials, cursor);
+  if (!page) return problem(401, "Not signed in");
+  if (page.threads.length === 0) return json({ threads: [], next: page.next } satisfies SavedThreads, { headers: { "Cache-Control": "no-store" } });
+  const wanted = page.threads.map(({ roomId, threadId }) => ({ roomId, threadId, replyLimit: 1, includeEmpty: true }));
+  const db = sharedDb(env);
+  let snapshots: Map<string, ThreadSnapshot>;
+  if (db) {
+    snapshots = await readThreadsAcrossRooms(db, wanted, env.SESSION_SECRET);
+  } else {
+    snapshots = new Map();
+    await eachAtMost([...Map.groupBy(wanted, ({ roomId }) => roomId)], ROOMS_AT_ONCE, async ([roomId, inRoom]) => {
+      const loaded = await env.CHAT_ROOM.getByName(roomId).threadsWithReplies(
+        roomId,
+        inRoom.map(({ threadId, replyLimit, includeEmpty }) => ({ threadId, replyLimit, includeEmpty })),
+      );
+      for (const { threadId, ...snapshot } of loaded) snapshots.set(`${roomId}:${threadId}`, snapshot);
+    });
+  }
+  const threads: SavedThread[] = [];
+  for (const entry of page.threads) {
+    const snapshot = snapshots.get(`${entry.roomId}:${entry.threadId}`);
+    if (!snapshot) continue;
+    threads.push({
+      roomId: entry.roomId,
+      room: entry.room,
+      parent: snapshot.parent,
+      replyCount: snapshot.parent.thread?.count ?? snapshot.replies.length,
+      latestReply: snapshot.replies.at(-1) ?? null,
+      unread: entry.unread,
+      mentions: entry.mentions,
+      unreadAt: entry.unreadAt,
+      unreadMessageId: entry.unreadMessageId,
+      savedAt: entry.savedAt,
+    });
+  }
+  return json({ threads, next: page.next } satisfies SavedThreads, { headers: { "Cache-Control": "no-store" } });
+}
+
+/** `GET /api/rooms/:id/saved-threads`: all saved thread ids in `roomId`. */
+async function roomSavedThreads(request: Request, env: Env, roomId: RoomId): Promise<Response> {
+  const credentials = await credentialsOf(request, env);
+  const saved = credentials && (await workspace(env).roomSavedThreads(credentials, roomId));
+  if (!saved) return problem(401, "Not signed in");
+  if (saved === "not found") return problem(404, ROOM_NOT_FOUND);
+  return json(saved satisfies RoomSavedThreads, { headers: { "Cache-Control": "no-store" } });
+}
+
+/** `PUT /api/rooms/:id/threads/:threadId/save`: saves or removes a thread from Later for the signed-in user. */
+async function setThreadSaved(request: Request, env: Env, roomId: RoomId, threadId: string): Promise<Response> {
+  if (!isThreadId(threadId)) return problem(404, "Message not found");
+  const credentials = await credentialsOf(request, env);
+  if (!credentials) return problem(401, "Not signed in");
+  const access = await workspace(env).roomAccess(credentials, roomId);
+  if (!access) return problem(401, "Not signed in");
+  if (!access.member) return problem(404, ROOM_NOT_FOUND);
+  if (access.banned) return tooManyRequests();
+  const parsed = parseThreadSaveBody(await jsonBodyOf(request));
+  if (typeof parsed === "string") return problem(400, parsed);
+  if (parsed.saved) {
+    const target = await env.CHAT_ROOM.getByName(roomId).threadTarget(roomId, threadId);
+    if (!target) return problem(404, "Message not found");
+  }
+  const saved = await workspace(env).setThreadSaved(credentials, roomId, threadId, parsed.saved);
+  if (saved === null) return problem(401, "Not signed in");
+  if (saved === "not found") return problem(404, ROOM_NOT_FOUND);
+  return json(saved satisfies ThreadSaveResult);
+}
+
+/** `POST /api/rooms/:id/threads/:threadId/unread`: manually marks a thread unread for the signed-in user. */
+async function markThreadUnread(request: Request, env: Env, roomId: RoomId, threadId: string): Promise<Response> {
+  if (!isThreadId(threadId)) return problem(404, "Message not found");
+  const credentials = await credentialsOf(request, env);
+  if (!credentials) return problem(401, "Not signed in");
+  const access = await workspace(env).roomAccess(credentials, roomId);
+  if (!access) return problem(401, "Not signed in");
+  if (!access.member) return problem(404, ROOM_NOT_FOUND);
+  if (access.banned) return tooManyRequests();
+  const target = await env.CHAT_ROOM.getByName(roomId).threadUnreadTarget(roomId, threadId);
+  if (!target) return problem(404, "Message not found");
+  const marked = await workspace(env).markThreadUnread(credentials, roomId, threadId, target);
+  if (marked === null) return problem(401, "Not signed in");
+  if (marked === "not found") return problem(404, ROOM_NOT_FOUND);
+  return json(marked satisfies ThreadUnreadResult);
 }
 
 /** `POST /api/threads/read`: marks all unread followed threads in non-hidden rooms read. */
@@ -1947,6 +2046,7 @@ function apiAction(request: Request, env: Env, pathname: string): (() => Respons
   if (pathname === "/api/huddles" && request.method === "GET") return () => pastHuddles(request, env);
   if (pathname === "/api/threads" && request.method === "GET") return () => followedThreads(request, env);
   if (pathname === "/api/threads/read" && request.method === "POST") return () => markAllThreadsRead(request, env);
+  if (pathname === "/api/saved-threads" && request.method === "GET") return () => savedThreads(request, env);
   const ownAppSignIn = pathname.match(/^\/api\/users\/me\/apps\/([^/]+)\/sign-in$/);
   if (ownAppSignIn && request.method === "POST") return () => beginOwnAppSignIn(request, env, ownAppSignIn[1]!);
   if (ownAppSignIn && request.method === "DELETE") return () => signOutOfApp(request, env, ownAppSignIn[1]!);
@@ -2049,11 +2149,20 @@ function apiAction(request: Request, env: Env, pathname: string): (() => Respons
   const roomFollows = pathname.match(/^\/api\/rooms\/([^/]+)\/thread-follows$/);
   if (roomFollows && request.method === "GET")
     return () => (isRoomId(roomFollows[1]!) ? roomThreadFollows(request, env, roomFollows[1]!) : problem(404, ROOM_NOT_FOUND));
+  const roomSaved = pathname.match(/^\/api\/rooms\/([^/]+)\/saved-threads$/);
+  if (roomSaved && request.method === "GET")
+    return () => (isRoomId(roomSaved[1]!) ? roomSavedThreads(request, env, roomSaved[1]!) : problem(404, ROOM_NOT_FOUND));
   const threadFollow = pathname.match(/^\/api\/rooms\/([^/]+)\/threads\/([^/]+)\/follow$/);
   if (threadFollow && request.method === "PUT")
     return () => (isRoomId(threadFollow[1]!) ? setThreadFollow(request, env, threadFollow[1]!, segmentText(threadFollow[2]!)) : problem(404, ROOM_NOT_FOUND));
   if (threadFollow && request.method === "GET")
     return () => (isRoomId(threadFollow[1]!) ? threadFollowing(request, env, threadFollow[1]!, segmentText(threadFollow[2]!)) : problem(404, ROOM_NOT_FOUND));
+  const threadSave = pathname.match(/^\/api\/rooms\/([^/]+)\/threads\/([^/]+)\/save$/);
+  if (threadSave && request.method === "PUT")
+    return () => (isRoomId(threadSave[1]!) ? setThreadSaved(request, env, threadSave[1]!, segmentText(threadSave[2]!)) : problem(404, ROOM_NOT_FOUND));
+  const threadUnread = pathname.match(/^\/api\/rooms\/([^/]+)\/threads\/([^/]+)\/unread$/);
+  if (threadUnread && request.method === "POST")
+    return () => (isRoomId(threadUnread[1]!) ? markThreadUnread(request, env, threadUnread[1]!, segmentText(threadUnread[2]!)) : problem(404, ROOM_NOT_FOUND));
   const threadRead = pathname.match(/^\/api\/rooms\/([^/]+)\/threads\/([^/]+)\/read$/);
   if (threadRead && request.method === "POST")
     return () => (isRoomId(threadRead[1]!) ? markThreadRead(request, env, threadRead[1]!, segmentText(threadRead[2]!)) : problem(404, ROOM_NOT_FOUND));

@@ -91,11 +91,13 @@ import {
   type RoomChanges,
   type RoomId,
   type RoomLayout,
+  type RoomSavedThreads,
   type RoomSettings,
   type RoomSocketParams,
   type RoomThreadFollows,
   type SavedPushSubscription,
   type SavedRoomLayout,
+  type SavedThreads,
   type Search,
   type SearchResults,
   type SearchSort,
@@ -115,6 +117,9 @@ import {
   type ThreadRepliesPage,
   type ThreadReplyBody,
   type ThreadReplyCreated,
+  type ThreadSaveBody,
+  type ThreadSaveResult,
+  type ThreadUnreadResult,
   type TurnstileKeysChange,
   type TurnstileSettings,
   type UserId,
@@ -1190,6 +1195,32 @@ export async function markThreadRead(roomId: RoomId, threadId: string, upTo?: st
   await request(`/api/rooms/${encodeURIComponent(roomId)}/threads/${encodeURIComponent(threadId)}/read`, {
     method: "POST",
     ...(upTo !== undefined && { body: JSON.stringify({ upTo } satisfies ThreadReadBody) }),
+  });
+}
+
+/** A page of the threads this person saved for later in non-hidden rooms, newest saved first. */
+export async function fetchSavedThreads(cursor?: string): Promise<SavedThreads> {
+  const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+  return request<SavedThreads>(`/api/saved-threads${query}`);
+}
+
+/** Which threads in room `roomId` this person has saved for later. */
+export async function fetchRoomSavedThreads(roomId: RoomId): Promise<RoomSavedThreads> {
+  return request<RoomSavedThreads>(`/api/rooms/${encodeURIComponent(roomId)}/saved-threads`);
+}
+
+/** Saves or removes `threadId` in room `roomId` from Later, answering the saved state and updated count. */
+export async function setThreadSaved(roomId: RoomId, threadId: string, saved: boolean): Promise<ThreadSaveResult> {
+  return request<ThreadSaveResult>(`/api/rooms/${encodeURIComponent(roomId)}/threads/${encodeURIComponent(threadId)}/save`, {
+    method: "PUT",
+    body: JSON.stringify({ saved } satisfies ThreadSaveBody),
+  });
+}
+
+/** Manually marks `threadId` in room `roomId` unread for this person. */
+export async function markThreadUnread(roomId: RoomId, threadId: string): Promise<ThreadUnreadResult> {
+  return request<ThreadUnreadResult>(`/api/rooms/${encodeURIComponent(roomId)}/threads/${encodeURIComponent(threadId)}/unread`, {
+    method: "POST",
   });
 }
 

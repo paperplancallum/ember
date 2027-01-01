@@ -150,6 +150,7 @@ export {
   invitationLink,
   isAppPage,
   KIND_SEGMENTS,
+  LATER_PATH,
   MAX_ID_LENGTH,
   NEW_AGENT_PATH,
   NEW_APP_PATH,
@@ -493,6 +494,11 @@ export interface Sidebar {
    * keep it current.
    */
   badgeUnreadThreads?: number;
+  /**
+   * How many threads they have saved for later in rooms they haven't hidden, left out at none.
+   * `saved_threads.changed` frames keep it current.
+   */
+  savedThreads?: number;
 }
 
 /**
@@ -2112,6 +2118,8 @@ export interface FollowedThread {
   unreadMessageId: string | null;
   /** When the thread's latest reply came, as an ISO time. */
   repliedAt: string;
+  /** Whether they have saved this thread for later. Left out when false. */
+  saved?: boolean;
 }
 
 /**
@@ -2131,6 +2139,55 @@ export interface FollowedThreads {
 export interface RoomThreadFollows {
   following: string[];
   unfollowed: string[];
+}
+
+/** How many saved threads each page of `/api/saved-threads` lists. */
+export const SAVED_THREADS_PAGE_SIZE = 20;
+
+/**
+ * A thread someone saved for later, as the Later page lists it: room metadata, the parent message,
+ * reply count, latest reply preview, unread state, and when it was saved.
+ */
+export interface SavedThread {
+  roomId: RoomId;
+  room: Room;
+  parent: Message;
+  replyCount: number;
+  latestReply: Message | null;
+  unread: number;
+  mentions: number;
+  unreadAt: string | null;
+  unreadMessageId: string | null;
+  savedAt: string;
+}
+
+/** A page of the threads someone saved for later, from `GET /api/saved-threads`, newest saved first. */
+export interface SavedThreads {
+  threads: SavedThread[];
+  next: string | null;
+}
+
+/** Which of a room's threads someone has saved for later, from `GET /api/rooms/<id>/saved-threads`. */
+export interface RoomSavedThreads {
+  threadIds: string[];
+}
+
+/** Body of `PUT /api/rooms/<id>/threads/<threadId>/save`. */
+export interface ThreadSaveBody {
+  saved: boolean;
+}
+
+/** Answer of `PUT /api/rooms/<id>/threads/<threadId>/save`. */
+export interface ThreadSaveResult {
+  saved: boolean;
+  savedThreads: number;
+}
+
+/** Answer of `POST /api/rooms/<id>/threads/<threadId>/unread`. */
+export interface ThreadUnreadResult {
+  unread: number;
+  unreadAt: string;
+  unreadMessageId: string;
 }
 
 /** A page of a thread's older replies, oldest first, from `GET /api/rooms/<id>/threads/<threadId>/replies`. */
@@ -2379,6 +2436,7 @@ export type ServerFrame =
       hasMore: boolean;
       ephemeral?: EphemeralMessage[];
       following?: boolean;
+      saved?: boolean;
       unreadAt?: string | null;
       unreadMessageId?: string | null;
     }
@@ -2440,6 +2498,11 @@ export type WorkspaceServerFrame =
   | { type: "threads.changed"; unread?: number; mentions?: number; badgeUnread?: number }
   /** They've turned reply notifications on or off for a thread, in this tab or another. */
   | { type: "thread.follow"; roomId: RoomId; threadId: string; following: boolean }
+  /**
+   * Their saved-for-later threads changed: `savedThreads` carries the updated count across non-hidden
+   * rooms, and `roomId`/`threadId`/`saved` are included when one specific thread changed or was deleted.
+   */
+  | { type: "saved_threads.changed"; savedThreads: number; roomId?: RoomId; threadId?: string; saved?: boolean }
   /**
    * Someone changed, as the people directory now lists them: they changed their profile, or an
    * administrator gave them another role, removed them, banned them or lifted their ban. Sent to everyone,
@@ -3479,6 +3542,12 @@ export function parseThreadReplyBody(data: unknown): (ThreadReplyBody & { alsoSe
 export function parseThreadFollowBody(data: unknown): ThreadFollowBody | string {
   if (!isJsonObject(data)) return "Expected a JSON object";
   return typeof data.following === "boolean" ? { following: data.following } : "following must be true or false";
+}
+
+/** Parses an untrusted `PUT /api/rooms/<id>/threads/<threadId>/save` body. Returns why it's refused instead. */
+export function parseThreadSaveBody(data: unknown): ThreadSaveBody | string {
+  if (!isJsonObject(data)) return "Expected a JSON object";
+  return typeof data.saved === "boolean" ? { saved: data.saved } : "saved must be true or false";
 }
 
 /**

@@ -430,6 +430,12 @@ export const THREAD_TARGET = `SELECT (
   ) AS latest_at
   FROM messages WHERE room_id = ? AND id = ? AND parent_id IS NULL AND deleted = 0`;
 
+/** Top-level message for manual mark-unread, along with its newest reply id/time if any replies exist. */
+export const THREAD_UNREAD_TARGET = `SELECT messages.id, messages.created_at, messages.deleted,
+    (SELECT latest.id FROM messages AS latest WHERE latest.parent_id = messages.id ORDER BY latest.id DESC LIMIT 1) AS latest_id,
+    (SELECT latest.created_at FROM messages AS latest WHERE latest.parent_id = messages.id ORDER BY latest.id DESC LIMIT 1) AS latest_at
+  FROM messages WHERE room_id = ? AND id = ? AND parent_id IS NULL`;
+
 /** A thread's parent (possibly tombstoned) and its newest replies, oldest first, with whether older ones exist. */
 export interface ThreadSnapshot {
   parent: Message;
@@ -629,11 +635,26 @@ export class MessageStore {
   }
 
   /**
-   * Each thread in `wanted` that the room still has with at least one reply, in one batch: statement 0
-   * reads all parent messages by id, and statements 1..k each read the newest `replyLimit + 1` replies
-   * via `index_messages_on_parent_id_and_id`.
+   * Target message for manually marking `threadId` unread: its newest reply id/time when replies exist,
+   * or the parent message itself when it has no replies yet. Null if missing, a reply, or deleted without replies.
    */
-  async threadsWithReplies(wanted: Array<{ threadId: string; replyLimit: number }>): Promise<Array<{ threadId: string } & ThreadSnapshot>> {
+  async unreadTarget(threadId: string): Promise<{ unreadAt: string; unreadMessageId: string; repliedAt: string } | null> {
+    const [row] = await this.db.all<{ id: string; created_at: string; deleted: number; latest_id: string | null; latest_at: string | null }>(
+      THREAD_UNREAD_TARGET,
+      this.roomId,
+      threadId,
+    );
+    if (!row || (row.deleted === 1 && row.latest_id === null)) return null;
+    const at = row.latest_at ?? row.created_at;
+    return { unreadAt: at, unreadMessageId: row.latest_id ?? row.id, repliedAt: at };
+  }
+
+  /**
+   * Each thread in `wanted` that the room still has (with at least one reply unless `includeEmpty` is true
+   * and the parent is undeleted), in one batch: statement 0 reads all parent messages by id, and
+   * statements 1..k each read the newest `replyLimit + 1` replies via `index_messages_on_parent_id_and_id`.
+   */
+  async threadsWithReplies(wanted: Array<{ threadId: string; replyLimit: number; includeEmpty?: boolean }>): Promise<Array<{ threadId: string } & ThreadSnapshot>> {
     if (wanted.length === 0) return [];
     const results = await this.db.batch([
       statement(MESSAGES_WITH_IDS, this.roomId, JSON.stringify([...new Set(wanted.map(({ threadId }) => threadId))])),
@@ -642,11 +663,11 @@ export class MessageStore {
     const parents = new Map((await this.messagesOf(results[0] as MessageRow[])).map((message) => [message.id, message]));
     const snapshots: Array<{ threadId: string } & ThreadSnapshot> = [];
     for (let i = 0; i < wanted.length; i++) {
-      const { threadId, replyLimit } = wanted[i]!;
+      const { threadId, replyLimit, includeEmpty = false } = wanted[i]!;
       const parent = parents.get(threadId);
       if (!parent || parent.parentId !== undefined) continue;
       const rows = results[i + 1] as MessageRow[];
-      if (rows.length === 0) continue;
+      if (rows.length === 0 && (!includeEmpty || parent.deleted)) continue;
       const replies = await this.messagesOf(rows.slice(0, replyLimit).reverse());
       snapshots.push({ threadId, parent, replies, hasMore: rows.length > replyLimit });
     }
@@ -1205,11 +1226,12 @@ export async function messagesAnywhereWithIds(db: Db, ids: string[], secret: str
 
 /**
  * Parents and newest replies for every thread `wanted` names across any rooms, in one D1 batch, keyed
- * by `${roomId}:${threadId}`. Threads whose parent is gone or that have no replies left are omitted.
+ * by `${roomId}:${threadId}`. Threads whose parent is gone, or that have no replies left (unless
+ * `includeEmpty` is true and the parent is undeleted), are omitted.
  */
 export async function readThreadsAcrossRooms(
   db: Db,
-  wanted: Array<{ roomId: RoomId; threadId: string; replyLimit: number }>,
+  wanted: Array<{ roomId: RoomId; threadId: string; replyLimit: number; includeEmpty?: boolean }>,
   secret: string,
 ): Promise<Map<string, ThreadSnapshot>> {
   const snapshots = new Map<string, ThreadSnapshot>();
@@ -1222,12 +1244,12 @@ export async function readThreadsAcrossRooms(
   ]);
   const parents = new Map((await toMessages(results[0] as MessageRow[], sign)).map((message) => [`${message.roomId}:${message.id}`, message]));
   for (let i = 0; i < wanted.length; i++) {
-    const { roomId, threadId, replyLimit } = wanted[i]!;
+    const { roomId, threadId, replyLimit, includeEmpty = false } = wanted[i]!;
     const key = `${roomId}:${threadId}`;
     const parent = parents.get(key);
     if (!parent || parent.parentId !== undefined) continue;
     const rows = results[i + 1] as MessageRow[];
-    if (rows.length === 0) continue;
+    if (rows.length === 0 && (!includeEmpty || parent.deleted)) continue;
     const replies = await toMessages(rows.slice(0, replyLimit).reverse(), sign);
     snapshots.set(key, { parent, replies, hasMore: rows.length > replyLimit });
   }

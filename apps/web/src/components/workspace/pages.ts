@@ -20,6 +20,7 @@ export { HangInvitations } from "./hang-invitations";
 export { HangPreview } from "./hang-preview";
 export { HangView } from "./hang-view";
 export { HangsPage } from "./hangs-page";
+export { LaterPage } from "./later-page";
 export { NewRoomPage } from "./new-room-page";
 export { PersonPage } from "./person-page";
 export { ProfilePage } from "./profile-page";

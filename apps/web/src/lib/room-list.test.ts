@@ -610,4 +610,12 @@ describe("Threads counts", () => {
     expect(cleared.list).not.toHaveProperty("threadMentions");
     expect(cleared.list).not.toHaveProperty("badgeUnreadThreads");
   });
+
+  it("updates savedThreads count and omits it at zero", () => {
+    const withSaved = roomListReducer(loaded, { type: "savedThreads", count: 4 });
+    expect(withSaved.list?.savedThreads).toBe(4);
+
+    const cleared = roomListReducer(withSaved, { type: "savedThreads", count: 0 });
+    expect(cleared.list).not.toHaveProperty("savedThreads");
+  });
 });

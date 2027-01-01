@@ -17,7 +17,7 @@ import {
 } from "react";
 import { QUICK_REACTION_COUNT, REACTIONS, type Message, type StoredFile } from "@ember/protocol";
 import type { DisplayNode } from "@ember/richtext/dom";
-import { Bell, BellOff, ChatPlusIn, Copy, Download, Edit, Emoji, MessageText, MoreHoriz, QuoteMessage, ShareAndroid, Trash, TriangleFlag, UserXmark } from "@/components/icons/iconoir";
+import { Bell, BellOff, ChatPlusIn, CheckCircle, Clock, Copy, Download, Edit, Emoji, MessageText, MoreHoriz, QuoteMessage, ShareAndroid, Trash, TriangleFlag, UserXmark } from "@/components/icons/iconoir";
 import { PageLink } from "@/components/page-link";
 import { ShareButton } from "@/components/share-button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -25,6 +25,7 @@ import { mentionedPerson, PeopleContext, useNameOf } from "@/hooks/use-directory
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { RoomsContext } from "@/hooks/use-rooms";
 import { permalinkOf } from "@/hooks/use-route";
+import { SavedThreadsContext, threadSaveLabel } from "@/hooks/use-saved-threads";
 import { ThreadFollowContext, threadFollowLabel } from "@/hooks/use-thread-follows";
 import { copyWithSuccess } from "@/lib/clipboard";
 import { replyQuote } from "@/lib/messages";
@@ -127,23 +128,43 @@ export function MessageActionsMenu({ message, nodes, row, threaded, editable, th
   const [actionsOpen, setActionsOpen] = useState(false);
   const [rendered, setRendered] = useState(false);
   const threadFollows = useContext(ThreadFollowContext);
+  const savedThreads = useContext(SavedThreadsContext);
   const canFollow = threadFollows !== null && message.parentId === undefined && !message.deleted;
+  const canSave = savedThreads !== null && message.parentId === undefined && !message.deleted;
   const subscribeFollow = useCallback(
     (onChange: () => void) => (actionsOpen && canFollow && threadFollows.subscribe ? threadFollows.subscribe(onChange) : () => {}),
     [actionsOpen, canFollow, threadFollows],
+  );
+  const subscribeSaved = useCallback(
+    (onChange: () => void) => (actionsOpen && canSave && savedThreads.subscribe ? savedThreads.subscribe(onChange) : () => {}),
+    [actionsOpen, canSave, savedThreads],
   );
   const following = useSyncExternalStore(
     subscribeFollow,
     () => (canFollow && threadFollows ? threadFollows.isFollowing(message) : false),
   );
+  const saved = useSyncExternalStore(
+    subscribeSaved,
+    () => (canSave && savedThreads ? savedThreads.isSaved(message.id) : false),
+  );
   // Until the thread's state has loaded, the toggle waits, as its label may be the default's.
   const followKnown = useSyncExternalStore(subscribeFollow, () => !canFollow || !threadFollows?.isKnown || threadFollows.isKnown(message));
+  const savedKnown = useSyncExternalStore(subscribeSaved, () => !canSave || !savedThreads?.isKnown || savedThreads.isKnown());
   const threadFollow = canFollow
     ? {
         following,
         known: followKnown,
         onChange: () => {
           void threadFollows.setFollowing(message.id, !following);
+        },
+      }
+    : undefined;
+  const threadSave = canSave
+    ? {
+        saved,
+        known: savedKnown,
+        onChange: () => {
+          void savedThreads.setSaved(message.id, !saved);
         },
       }
     : undefined;
@@ -176,6 +197,10 @@ export function MessageActionsMenu({ message, nodes, row, threaded, editable, th
   useEffect(() => {
     if (actionsOpen && canFollow) threadFollows.ensureLoaded?.(message);
   }, [actionsOpen, canFollow, threadFollows, message]);
+
+  useEffect(() => {
+    if (actionsOpen && canSave) savedThreads.ensureLoaded?.();
+  }, [actionsOpen, canSave, savedThreads]);
 
   const show = (byHovering: boolean) => {
     hoverOpened.current = byHovering;
@@ -233,6 +258,11 @@ export function MessageActionsMenu({ message, nodes, row, threaded, editable, th
   const toggleFollow = () => {
     close();
     threadFollow?.onChange();
+    trigger.current?.focus({ preventScroll: true });
+  };
+  const toggleSave = () => {
+    close();
+    threadSave?.onChange();
     trigger.current?.focus({ preventScroll: true });
   };
 
@@ -588,6 +618,12 @@ export function MessageActionsMenu({ message, nodes, row, threaded, editable, th
               <button type="button" className={cn(ITEM, "disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent")} disabled={!threadFollow.known} onClick={toggleFollow}>
                 {threadFollow.following ? <BellOff /> : <Bell />}
                 {threadFollowLabel(threadFollow.following)}
+              </button>
+            )}
+            {threadSave && (
+              <button type="button" className={cn(ITEM, "disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent")} disabled={!threadSave.known} onClick={toggleSave}>
+                {threadSave.saved ? <CheckCircle /> : <Clock />}
+                {threadSaveLabel(threadSave.saved)}
               </button>
             )}
             {(block || onReport) && <hr className="my-1 border-message-border" />}

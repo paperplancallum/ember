@@ -9,6 +9,7 @@ import { useMessageEditors } from "@/hooks/use-message-editors";
 import { useRoom } from "@/hooks/use-room";
 import { useVisit } from "@/hooks/use-route";
 import { useSlashCommands } from "@/hooks/use-slash-commands";
+import { SavedThreadsContext, useRoomSavedThreads } from "@/hooks/use-saved-threads";
 import { ThreadFollowContext, useRoomThreadFollows } from "@/hooks/use-thread-follows";
 import { useTitle } from "@/hooks/use-title";
 import type { Room } from "@/lib/api";
@@ -103,6 +104,7 @@ export function RoomView({
 }: Props) {
   const { state, frames, postMessage, postFiles, typing, loadOlder, loadNewer, jump, messageActions, scheduling, dismissNotice, givenBack } = useRoom(room.id, me, onSessionChanged, messageId);
   const threadFollows = useRoomThreadFollows(room, me.id, state.connections, onFailed);
+  const savedThreads = useRoomSavedThreads(room.id, state.connections, onFailed);
   // Schedule for later, in the room's composer and its thread's, each saying when a message it schedules will be sent.
   const flash = useFlash();
   const { scheduled } = state;
@@ -157,6 +159,7 @@ export function RoomView({
 
   return (
     <ThreadFollowContext value={deleted ? null : threadFollows}>
+      <SavedThreadsContext value={deleted ? null : savedThreads}>
       {/* The room's header and messages, placed in the page's grid as if they were its own. */}
       <div className="contents" inert={covered}>
         <RoomHeader
@@ -240,6 +243,7 @@ export function RoomView({
           onFailed={onFailed}
         />
       )}
+      </SavedThreadsContext>
     </ThreadFollowContext>
   );
 }

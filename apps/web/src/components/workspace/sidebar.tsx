@@ -1,12 +1,12 @@
 import { useContext, useId, useMemo, type MouseEvent, type ReactNode } from "react";
 import type { Favorites, LiveHang, Me, RoomId, Section, SidebarRoom, SidebarSection, UserId } from "@ember/protocol";
-import { ChatPlusIn, Headset, MessageText, NavArrowDown, NavArrowRight, StarSolid } from "@/components/icons/iconoir";
+import { ChatPlusIn, Clock, Headset, MessageText, NavArrowDown, NavArrowRight, StarSolid } from "@/components/icons/iconoir";
 import { RoomIcon } from "@/components/icons/room-icon";
 import { PageLink } from "@/components/page-link";
 import { useAccount } from "@/hooks/use-account";
 import { PeopleContext, useNameOf, usePausedUntil, usePresenceOf, type Presence } from "@/hooks/use-directory";
 import { useFoldedSections } from "@/hooks/use-folded-sections";
-import { HANGS_PATH, NEW_DIRECT_PATH, roomPath, THREADS_PATH } from "@/hooks/use-route";
+import { HANGS_PATH, LATER_PATH, NEW_DIRECT_PATH, roomPath, THREADS_PATH } from "@/hooks/use-route";
 import { useStarOrder } from "@/hooks/use-star-order";
 import { membersShown } from "@/lib/directs";
 import { hangsGoingOn } from "@/lib/hang-list";
@@ -80,6 +80,10 @@ interface Props {
   threadMentions?: number;
   /** Whether the Threads page is the one showing. */
   onThreads?: boolean;
+  /** How many threads are saved for later in non-hidden rooms, shown as a count pill on Later. */
+  savedThreads?: number;
+  /** Whether the Later page is the one showing. */
+  onLater?: boolean;
   currentRoomId: string | null;
   /** Whether Activity is on, which shows only the rows marked unread. */
   unreadOnly: boolean;
@@ -140,6 +144,8 @@ export function Sidebar({
   unreadThreads = 0,
   threadMentions = 0,
   onThreads = false,
+  savedThreads = 0,
+  onLater = false,
   currentRoomId,
   unreadOnly,
   agents,
@@ -168,6 +174,7 @@ export function Sidebar({
     [directs, currentRoomId, hangs, meId],
   );
   const showThreads = !unreadOnly || unreadThreads > 0;
+  const showLater = !unreadOnly;
   const showHangs = hangsOn && !unreadOnly;
   const empty = loaded && listed.length === 0 && directsListed.length === 0 && (!unreadOnly || unreadThreads === 0);
   const helpId = useId();
@@ -240,9 +247,10 @@ export function Sidebar({
       </hgroup>
       <DrawerSearchField workspaceName={workspaceName} />
 
-      {(showThreads || showHangs) && (
+      {(showThreads || showLater || showHangs) && (
         <div className="flex flex-col">
           {showThreads && <ThreadsRow current={onThreads} unread={unreadThreads} mentions={threadMentions} />}
+          {showLater && <LaterRow current={onLater} count={savedThreads} />}
           {showHangs && <HangsRow current={onHangs} goingOn={goingOn} />}
         </div>
       )}
@@ -367,6 +375,30 @@ function ThreadsRow({ current, unread, mentions }: { current: boolean; unread: n
       {mentions > 0 && (
         <span aria-hidden="true" className={cn(COUNT, "ml-auto bg-mention text-mention-foreground")}>
           {shownCount(mentions)}
+        </span>
+      )}
+    </PageLink>
+  );
+}
+
+/**
+ * Later: a row matching ThreadsRow, with a clock icon, linking to /later, and a subtle count pill when
+ * saved threads exist.
+ */
+function LaterRow({ current, count }: { current: boolean; count: number }) {
+  return (
+    <PageLink
+      href={LATER_PATH}
+      data-item
+      aria-current={current ? "page" : undefined}
+      aria-label={count > 0 ? `Later, ${count} saved` : undefined}
+      className={ROW}
+    >
+      <Clock className="w-[18px] shrink-0 text-muted-foreground" />
+      <span className="truncate">Later</span>
+      {count > 0 && (
+        <span aria-hidden="true" className={cn(COUNT, "ml-auto bg-foreground/8 text-message-muted")}>
+          {shownCount(count)}
         </span>
       )}
     </PageLink>

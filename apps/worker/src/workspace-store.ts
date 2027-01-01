@@ -13,6 +13,7 @@ import {
   NAVIGATION_SLOTS,
   PASSWORD_RESET_CODE_TRIES,
   RECENT_SEARCHES,
+  SAVED_THREADS_PAGE_SIZE,
   THREADS_PAGE_SIZE,
   emailDomainOf,
   isHost,
@@ -44,6 +45,7 @@ import {
   type RoomId,
   type RoomKind,
   type RoomLayout,
+  type RoomSavedThreads,
   type RoomSettings,
   type RoomThreadFollows,
   type SavedRoomLayout,
@@ -766,6 +768,8 @@ export interface SidebarRooms {
   threadMentions: number;
   /** How many followed unread threads count toward Activity and app badges (unmuted, or muted with mentions). */
   badgeUnreadThreads: number;
+  /** How many threads they have saved for later in non-hidden rooms. */
+  savedThreads: number;
 }
 
 /** Unread thread counts for one person across their non-hidden rooms. */
@@ -784,6 +788,19 @@ export interface ThreadFollow {
   unreadAt: string | null;
   unreadMessageId: string | null;
   repliedAt: string;
+  saved: boolean;
+}
+
+/** A thread someone saved for later, with room metadata and current unread state (if following). */
+export interface SavedThreadEntry {
+  roomId: RoomId;
+  room: Room;
+  threadId: string;
+  savedAt: string;
+  unread: number;
+  mentions: number;
+  unreadAt: string | null;
+  unreadMessageId: string | null;
 }
 
 /** Position in `/api/threads` pagination: which half (unread or read) and the last listed thread's sort key. */
@@ -793,12 +810,40 @@ export interface ThreadCursor {
   threadId: string;
 }
 
-/** Someone's stored follow and unread state on a thread, plus whether its room is a 1:1 DM. */
+/** Position in `/api/saved-threads` pagination: the last listed saved thread's sort key. */
+export interface SavedThreadCursor {
+  savedAt: string;
+  threadId: string;
+}
+
+/** Someone's stored follow, saved, and unread state on a thread, plus whether its room is a 1:1 DM. */
 export interface ThreadState {
   following: boolean | null;
+  saved: boolean;
   unreadAt: string | null;
   unreadMessageId: string | null;
   directPair: boolean;
+}
+
+/** Encodes a `SavedThreadCursor` as an opaque URL-safe token for `GET /api/saved-threads?cursor=...`. */
+export function encodeSavedThreadCursor({ savedAt, threadId }: SavedThreadCursor): string {
+  return btoa(JSON.stringify([savedAt, threadId])).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Decodes an opaque cursor from `GET /api/saved-threads?cursor=...`, or null if malformed. */
+export function parseSavedThreadCursor(raw: string): SavedThreadCursor | null {
+  if (raw.length === 0 || raw.length > 256 || !/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  try {
+    const padded = raw.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (raw.length % 4)) % 4);
+    const parsed: unknown = JSON.parse(atob(padded));
+    if (!Array.isArray(parsed) || parsed.length !== 2) return null;
+    const [savedAt, threadId] = parsed;
+    if (typeof savedAt !== "string" || typeof threadId !== "string") return null;
+    if (savedAt.length === 0 || savedAt.length > 64 || threadId.length === 0 || threadId.length > MAX_ID_LENGTH) return null;
+    return { savedAt, threadId };
+  } catch {
+    return null;
+  }
 }
 
 /** Encodes a `ThreadCursor` as an opaque URL-safe token for `GET /api/threads?cursor=...`. */
@@ -872,6 +917,8 @@ export interface SavedRoomChange {
   ranked: boolean;
   /** The AI agent in its conversation once it's changed, while it can be (`LISTENER`), as who's in it says too, or null. */
   listener: UserId | null;
+  /** Users whose saved_threads rows in this room were pruned when their membership was removed. */
+  prunedSavedUserIds: UserId[];
 }
 
 /** What applying events from a room's log changed. */
@@ -890,6 +937,8 @@ export interface AppliedEvents {
   asks: AssistantAsk[];
   /** Whose unread thread counts changed, additional followers to nudge, and reply authors/mentioned users newly/re-following a thread. */
   threads: { counts: Map<UserId, ThreadCounts>; nudged: UserId[]; followed: Array<{ threadId: string; userIds: UserId[] }> };
+  /** Whose saved-thread counts changed and which saved rows were dropped when threads were deleted for good. */
+  savedThreads: { counts: Map<UserId, number>; forgotten: Array<{ threadId: string; userIds: UserId[] }> };
 }
 
 /**
@@ -2953,11 +3002,13 @@ export const FOLLOW_REPLY = `INSERT INTO thread_follows (user_id, room_id, threa
     following = 1,
     replied_at = CASE WHEN thread_follows.replied_at IS NULL OR excluded.replied_at > thread_follows.replied_at THEN excluded.replied_at ELSE thread_follows.replied_at END,
     unread_at = CASE
+      WHEN excluded.unread_count = 1 AND thread_follows.unread_message_id = thread_follows.thread_id THEN excluded.unread_at
       WHEN excluded.unread_count = 1 THEN coalesce(thread_follows.unread_at, excluded.unread_at)
       WHEN thread_follows.user_id = ?4 OR thread_follows.user_id IN (SELECT value FROM json_each(?5)) THEN NULL
       ELSE thread_follows.unread_at
     END,
     unread_message_id = CASE
+      WHEN excluded.unread_count = 1 AND thread_follows.unread_message_id = thread_follows.thread_id THEN excluded.unread_message_id
       WHEN excluded.unread_count = 1 THEN coalesce(thread_follows.unread_message_id, excluded.unread_message_id)
       WHEN thread_follows.user_id = ?4 OR thread_follows.user_id IN (SELECT value FROM json_each(?5)) THEN NULL
       ELSE thread_follows.unread_message_id
@@ -2975,22 +3026,30 @@ export const FOLLOW_REPLY = `INSERT INTO thread_follows (user_id, room_id, threa
   RETURNING user_id, unread_count, following`;
 
 /** Clears ?2's unread state on thread ?3 in room ?1 from a room log event numbered ?4, once applied. */
-export const READ_THREAD = `UPDATE thread_follows SET unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
+export const READ_THREAD = `UPDATE thread_follows SET
+    replied_at = CASE WHEN unread_message_id = thread_id THEN NULL ELSE replied_at END,
+    unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
   WHERE user_id = ?2 AND room_id = ?1 AND thread_id = ?3 AND unread_at IS NOT NULL AND ?4 > (SELECT applied_seq FROM rooms WHERE id = ?1)
   RETURNING user_id, 1 AS recount, following`;
 
 /** Clears ?1's unread state on thread ?3 in room ?2 directly (from `POST .../read` without an `upTo` bound). */
-export const MARK_THREAD_READ = `UPDATE thread_follows SET unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
+export const MARK_THREAD_READ = `UPDATE thread_follows SET
+    replied_at = CASE WHEN unread_message_id = thread_id THEN NULL ELSE replied_at END,
+    unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
   WHERE user_id = ?1 AND room_id = ?2 AND thread_id = ?3 AND unread_at IS NOT NULL
   RETURNING user_id`;
 
 /** Clears ?1's unread state on thread ?3 in room ?2 only if no reply newer than ?4 (`upTo`) has arrived. */
-export const MARK_THREAD_READ_UP_TO = `UPDATE thread_follows SET unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
+export const MARK_THREAD_READ_UP_TO = `UPDATE thread_follows SET
+    replied_at = CASE WHEN unread_message_id = thread_id THEN NULL ELSE replied_at END,
+    unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
   WHERE user_id = ?1 AND room_id = ?2 AND thread_id = ?3 AND unread_at IS NOT NULL AND replied_at <= ?4
   RETURNING user_id`;
 
 /** Clears every unread followed thread of ?1's in rooms they haven't hidden (`POST /api/threads/read`). */
-export const MARK_ALL_THREADS_READ = `UPDATE thread_follows SET unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
+export const MARK_ALL_THREADS_READ = `UPDATE thread_follows SET
+    replied_at = CASE WHEN unread_message_id = thread_id THEN NULL ELSE replied_at END,
+    unread_at = NULL, unread_message_id = NULL, unread_count = 0, mention_count = 0
   WHERE user_id = ?1 AND following = 1 AND unread_at IS NOT NULL AND replied_at IS NOT NULL
     AND EXISTS (SELECT 1 FROM memberships WHERE memberships.user_id = thread_follows.user_id AND memberships.room_id = thread_follows.room_id AND memberships.involvement <> 'invisible')
   RETURNING thread_id`;
@@ -3076,7 +3135,8 @@ export const UNREAD_THREAD_FOLLOWERS = `SELECT DISTINCT user_id FROM thread_foll
 const FOLLOWED_THREAD_COLUMNS = `thread_follows.room_id AS roomId, thread_follows.thread_id AS threadId,
   thread_follows.unread_count AS unread, thread_follows.mention_count AS mentions,
   thread_follows.unread_at AS unreadAt, thread_follows.unread_message_id AS unreadMessageId,
-  thread_follows.replied_at AS repliedAt`;
+  thread_follows.replied_at AS repliedAt,
+  EXISTS (SELECT 1 FROM saved_threads WHERE saved_threads.user_id = thread_follows.user_id AND saved_threads.room_id = thread_follows.room_id AND saved_threads.thread_id = thread_follows.thread_id) AS saved`;
 
 /** Unread followed threads for ?1 in non-hidden rooms, newest reply first (zero-sort index scan). */
 export const FOLLOWED_THREADS_UNREAD = `SELECT ${FOLLOWED_THREAD_COLUMNS}
@@ -3116,10 +3176,11 @@ export const FOLLOWED_THREADS_READ_AFTER = `SELECT ${FOLLOWED_THREAD_COLUMNS}
   ORDER BY thread_follows.replied_at DESC, thread_follows.thread_id DESC
   LIMIT ?4`;
 
-/** Stored follow/unread state for user ?1 on thread ?3 in room ?2, plus whether room ?2 is a 1:1 DM. */
+/** Stored follow/unread state for user ?1 on thread ?3 in room ?2, plus saved flag and whether room ?2 is a 1:1 DM. */
 export const THREAD_STATE = `SELECT thread_follows.following,
     thread_follows.unread_at AS unreadAt,
     thread_follows.unread_message_id AS unreadMessageId,
+    EXISTS (SELECT 1 FROM saved_threads WHERE saved_threads.user_id = ?1 AND saved_threads.room_id = rooms.id AND saved_threads.thread_id = ?3) AS saved,
     (rooms.kind = 'direct' AND (SELECT count(*) FROM memberships WHERE room_id = rooms.id) <= 2) AS directPair
   FROM rooms
   LEFT JOIN thread_follows ON thread_follows.user_id = ?1 AND thread_follows.room_id = rooms.id AND thread_follows.thread_id = ?3
@@ -3127,6 +3188,115 @@ export const THREAD_STATE = `SELECT thread_follows.following,
 
 /** Every explicit follow or unfollow row user ?1 has in room ?2, via primary-key prefix. */
 export const ROOM_THREAD_FOLLOWS = `SELECT thread_id, following FROM thread_follows WHERE user_id = ?1 AND room_id = ?2`;
+
+/** Manually marks thread ?3 in room ?2 unread for member ?1 (`POST .../unread`). */
+export const MARK_THREAD_UNREAD = `INSERT INTO thread_follows (user_id, room_id, thread_id, following, replied_at, unread_at, unread_message_id, unread_count, mention_count)
+  SELECT ?1, ?2, ?3, 1, ?4, ?5, ?6, 1, 0
+  WHERE EXISTS (SELECT 1 FROM memberships WHERE room_id = ?2 AND user_id = ?1)
+  ON CONFLICT (user_id, room_id, thread_id) DO UPDATE SET
+    following = 1,
+    replied_at = CASE
+      WHEN thread_follows.replied_at IS NULL OR excluded.replied_at > thread_follows.replied_at THEN excluded.replied_at
+      ELSE thread_follows.replied_at
+    END,
+    unread_at = excluded.unread_at,
+    unread_message_id = excluded.unread_message_id,
+    unread_count = 1
+  RETURNING user_id`;
+
+/** Saves thread ?3 in room ?2 for member ?1 at ?4 (idempotent: keeps original `saved_at` if already saved). */
+export const SAVE_THREAD = `INSERT INTO saved_threads (user_id, room_id, thread_id, saved_at)
+  SELECT ?1, ?2, ?3, ?4
+  WHERE EXISTS (SELECT 1 FROM memberships WHERE room_id = ?2 AND user_id = ?1)
+  ON CONFLICT (user_id, room_id, thread_id) DO NOTHING`;
+
+/** Removes thread ?3 in room ?2 from member ?1's saved list. */
+export const UNSAVE_THREAD = `DELETE FROM saved_threads WHERE user_id = ?1 AND room_id = ?2 AND thread_id = ?3`;
+
+/** Count of saved threads in non-hidden rooms for each user in JSON list ?1, reading the covering saved-at index. */
+export const SAVED_THREAD_COUNT = `SELECT ids.value AS user_id, (
+    SELECT count(*)
+    FROM saved_threads
+    JOIN memberships ON memberships.user_id = saved_threads.user_id AND memberships.room_id = saved_threads.room_id
+    WHERE saved_threads.user_id = ids.value AND memberships.involvement <> 'invisible'
+  ) AS count
+  FROM json_each(?1) AS ids`;
+
+/** Members who have saved any thread in room ?1, read through `index_saved_threads_on_room_id_and_user_id`. */
+export const SAVED_THREAD_USERS = `SELECT DISTINCT user_id FROM saved_threads WHERE room_id = ?1`;
+
+/** Deletes all saved_threads rows for thread ?2 in room ?1 once deleted for good (event ?3). */
+export const FORGET_SAVED_THREAD = `DELETE FROM saved_threads
+  WHERE room_id = ?1 AND thread_id = ?2 AND ?3 > (SELECT applied_seq FROM rooms WHERE id = ?1)
+  RETURNING user_id`;
+
+/** Deletes saved_threads rows in room ?1 for users who are no longer members of room ?1. */
+export const PRUNE_ROOM_SAVED_THREADS = `DELETE FROM saved_threads
+  WHERE room_id = ?1 AND NOT EXISTS (
+    SELECT 1 FROM memberships WHERE memberships.room_id = saved_threads.room_id AND memberships.user_id = saved_threads.user_id
+  )
+  RETURNING user_id`;
+
+/** Deletes saved_threads rows for user ?1 in rooms they are no longer a member of. */
+export const PRUNE_USER_SAVED_THREADS = `DELETE FROM saved_threads
+  WHERE user_id = ?1 AND NOT EXISTS (
+    SELECT 1 FROM memberships WHERE memberships.room_id = saved_threads.room_id AND memberships.user_id = saved_threads.user_id
+  )`;
+
+/** Every saved thread id user ?1 has in room ?2, via primary-key prefix. */
+export const ROOM_SAVED_THREADS = `SELECT thread_id FROM saved_threads WHERE user_id = ?1 AND room_id = ?2`;
+
+const SAVED_THREAD_COLUMNS = `saved_threads.room_id AS roomId, saved_threads.thread_id AS threadId,
+  saved_threads.saved_at AS savedAt,
+  coalesce(thread_follows.unread_count, 0) AS unread,
+  coalesce(thread_follows.mention_count, 0) AS mentions,
+  thread_follows.unread_at AS unreadAt,
+  thread_follows.unread_message_id AS unreadMessageId,
+  rooms.kind AS roomKind,
+  rooms.name AS roomName,
+  rooms.icon AS roomIcon,
+  ${ACTIVE_AT}`;
+
+/** Saved threads for ?1 in non-hidden rooms, newest saved first (zero-sort index scan). */
+export const SAVED_THREADS = `SELECT ${SAVED_THREAD_COLUMNS}
+  FROM saved_threads
+  JOIN memberships ON memberships.user_id = saved_threads.user_id AND memberships.room_id = saved_threads.room_id
+  JOIN rooms ON rooms.id = saved_threads.room_id
+  LEFT JOIN thread_follows ON thread_follows.user_id = saved_threads.user_id AND thread_follows.room_id = saved_threads.room_id AND thread_follows.thread_id = saved_threads.thread_id AND thread_follows.following = 1
+  WHERE saved_threads.user_id = ?1 AND memberships.involvement <> 'invisible'
+  ORDER BY saved_threads.saved_at DESC, saved_threads.thread_id DESC
+  LIMIT ?2`;
+
+/** Next page of saved threads for ?1 after cursor (?2, ?3), newest saved first. */
+export const SAVED_THREADS_AFTER = `SELECT ${SAVED_THREAD_COLUMNS}
+  FROM saved_threads
+  JOIN memberships ON memberships.user_id = saved_threads.user_id AND memberships.room_id = saved_threads.room_id
+  JOIN rooms ON rooms.id = saved_threads.room_id
+  LEFT JOIN thread_follows ON thread_follows.user_id = saved_threads.user_id AND thread_follows.room_id = saved_threads.room_id AND thread_follows.thread_id = saved_threads.thread_id AND thread_follows.following = 1
+  WHERE saved_threads.user_id = ?1 AND memberships.involvement <> 'invisible'
+    AND (saved_threads.saved_at, saved_threads.thread_id) < (?2, ?3)
+  ORDER BY saved_threads.saved_at DESC, saved_threads.thread_id DESC
+  LIMIT ?4`;
+
+/** Members of the rooms in JSON list ?1 (no SQL ORDER BY so zero TEMP B-TREE; sort by id in JS). */
+export const DIRECT_MEMBERS_FOR_ROOMS = `SELECT memberships.room_id, users.id, users.name
+  FROM json_each(?1) AS wanted
+  JOIN memberships ON memberships.room_id = wanted.value
+  JOIN users ON users.id = memberships.user_id`;
+
+interface SavedThreadRow {
+  roomId: RoomId;
+  threadId: string;
+  savedAt: string;
+  unread: number;
+  mentions: number;
+  unreadAt: string | null;
+  unreadMessageId: string | null;
+  roomKind: RoomKind;
+  roomName: string | null;
+  roomIcon: string | null;
+  active_at: string;
+}
 
 interface ThreadCountsRow {
   user_id: UserId;
@@ -5788,6 +5958,7 @@ export class WorkspaceStore {
       statement(QUEUE_PERSON_SESSION_REVOCATIONS, SESSION_TAG_PREFIX, code, dueAt, userId),
       statement(QUEUE_PERSON_CONNECTION_REVOCATIONS, CONNECTION_TAG_PREFIX, code, dueAt, userId),
       statement(LEAVE_SHARED_ROOMS, userId),
+      statement(PRUNE_USER_SAVED_THREADS, userId),
       statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
       ...forgettingSearches(userId),
       statement(`DELETE FROM push_subscriptions WHERE user_id = ?`, userId),
@@ -5822,11 +5993,13 @@ export class WorkspaceStore {
       statement(BLOCKED_BY_BLOCKERS, userId),
       statement(CLEAR_REPORTS_OF, DELETED_PERSON_NAME, userId),
       statement(LEAVE_SHARED_ROOMS, userId),
+      statement(PRUNE_USER_SAVED_THREADS, userId),
       statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
       ...forgettingSearches(userId),
       statement(`DELETE FROM push_subscriptions WHERE user_id = ?`, userId),
       statement(`DELETE FROM favorites WHERE user_id = ?`, userId),
       statement(`DELETE FROM thread_follows WHERE user_id = ?`, userId),
+      statement(`DELETE FROM saved_threads WHERE user_id = ?`, userId),
       statement(`DELETE FROM blocks WHERE user_id = ?1 OR blocked_id = ?1`, userId),
       statement(`DELETE FROM identities WHERE user_id = ?`, userId),
       statement(`DELETE FROM pending_identities WHERE user_id = ?`, userId),
@@ -6267,7 +6440,7 @@ export class WorkspaceStore {
    * an active administrator, or else the ones with a room of theirs.
    */
   async roomsFor(userId: UserId): Promise<SidebarRooms> {
-    const [rows, [original], starred, [user], members, blocked, [reports], sections, [threads]] = (await this.db.batch([
+    const [rows, [original], starred, [user], members, blocked, [reports], sections, [threads], [saved]] = (await this.db.batch([
       statement(ROOMS_FOR_USER, userId),
       statement(ORIGINAL_ROOM),
       statement(FAVORITES_FOR_USER, userId),
@@ -6277,7 +6450,8 @@ export class WorkspaceStore {
       statement(OPEN_REPORTS_OF_ADMINISTRATOR, userId),
       statement(SECTIONS),
       statement(UNREAD_THREADS, JSON.stringify([userId])),
-    ])) as [SidebarRow[], Array<{ id: RoomId }>, Array<{ room_id: RoomId }>, SidebarUserRow[], DirectMemberRow[], BlockedRow[], Array<{ open: number }>, Section[], ThreadCountsRow[]];
+      statement(SAVED_THREAD_COUNT, JSON.stringify([userId])),
+    ])) as [SidebarRow[], Array<{ id: RoomId }>, Array<{ room_id: RoomId }>, SidebarUserRow[], DirectMemberRow[], BlockedRow[], Array<{ open: number }>, Section[], ThreadCountsRow[], Array<{ count: number }>];
     const membersByRoom = Map.groupBy(members, (member) => member.room_id);
     const { unread: unreadThreads, mentions: threadMentions, badgeUnread: badgeUnreadThreads } = parseThreadCounts(threads?.counts);
     return {
@@ -6293,6 +6467,7 @@ export class WorkspaceStore {
       unreadThreads,
       threadMentions,
       badgeUnreadThreads,
+      savedThreads: saved?.count ?? 0,
     };
   }
 
@@ -6623,6 +6798,7 @@ export class WorkspaceStore {
       const threadSeeing = event.threadViewerIds !== undefined ? JSON.stringify(event.threadViewerIds) : event.threadOnly ? seeing : "[]";
       const threadMark = threadMarkOf(roomId, event, threadSeeing, seeing);
       const followed = threadMark && statements.push(threadMark) - 1;
+      const savedGone = kind === "thread-gone" && event.threadId !== undefined ? statements.push(statement(FORGET_SAVED_THREAD, roomId, event.threadId, seq)) - 1 : null;
       const trim = threadTrimOf(roomId, event);
       if (trim) statements.push(trim);
       const counting = mentionCountsOf(roomId, event, seeing, activeIds);
@@ -6634,7 +6810,7 @@ export class WorkspaceStore {
       // A bot's reply is never delivered to webhooks, as Campfire posts one without delivering it, nor is
       // @ember's answer, which is a reply too.
       const bots = kind === "message" && mentions !== null ? statements.push(statement(MESSAGE_BOTS, roomId, userId, mentions, seq)) - 1 : null;
-      return { event, marks, mentioned, pushes, notified, bots, followed };
+      return { event, marks, mentioned, pushes, notified, bots, followed, savedGone };
     });
     const told = statements.length;
     statements.push(...(message ? [statement(TOLD_OF_DIRECT_MESSAGE, roomId, message.seq), statement(APPLIED_WITH_MESSAGE, last, roomId, messageAt!)] : [statement(APPLIED, last, roomId)]));
@@ -6679,7 +6855,17 @@ export class WorkspaceStore {
         }
       }
     }
-    const counts = await this.unreadThreadsOf(recounted);
+    const forgottenSaved: Array<{ threadId: string; userIds: UserId[] }> = [];
+    const savedAffected: UserId[] = [];
+    for (const { event, savedGone } of applied) {
+      if (savedGone === null || event.threadId === undefined) continue;
+      const users = userIdsOf(results[savedGone] as UserIdRow[]);
+      if (users.length > 0) {
+        forgottenSaved.push({ threadId: event.threadId, userIds: users });
+        savedAffected.push(...users);
+      }
+    }
+    const [counts, savedCounts] = await Promise.all([this.unreadThreadsOf(recounted), this.savedThreadCountsOf(savedAffected)]);
     const nudgedUnique = [...new Set(nudged)].filter((id) => !counts.has(id));
     const followed = [...followedByThread].map(([threadId, users]) => ({ threadId, userIds: [...users] }));
     return {
@@ -6690,6 +6876,7 @@ export class WorkspaceStore {
       webhooks,
       asks,
       threads: { counts, nudged: nudgedUnique, followed },
+      savedThreads: { counts: savedCounts, forgotten: forgottenSaved },
     };
   }
 
@@ -6698,6 +6885,99 @@ export class WorkspaceStore {
     if (userIds.length === 0) return new Map();
     const rows = await this.db.all<ThreadCountsRow>(UNREAD_THREADS, JSON.stringify([...new Set(userIds)]));
     return new Map(rows.map((row) => [row.user_id, parseThreadCounts(row.counts)]));
+  }
+
+  /** Saved thread counts in non-hidden rooms for each of `userIds` (`SAVED_THREAD_COUNT`), each once. */
+  async savedThreadCountsOf(userIds: UserId[]): Promise<Map<UserId, number>> {
+    if (userIds.length === 0) return new Map();
+    const rows = await this.db.all<{ user_id: UserId; count: number }>(SAVED_THREAD_COUNT, JSON.stringify([...new Set(userIds)]));
+    return new Map(rows.map((row) => [row.user_id, row.count]));
+  }
+
+  /** Members who currently have a saved thread in room `roomId` (`SAVED_THREAD_USERS`). */
+  async savedThreadUsers(roomId: RoomId): Promise<UserId[]> {
+    return userIdsOf(await this.db.all<UserIdRow>(SAVED_THREAD_USERS, roomId));
+  }
+
+  /**
+   * One page of the threads `userId` saved in non-hidden rooms, newest saved first, using a zero-sort
+   * covering index scan and an opaque cursor.
+   */
+  async savedThreads(userId: UserId, cursor: SavedThreadCursor | null = null, limit = SAVED_THREADS_PAGE_SIZE): Promise<{ threads: SavedThreadEntry[]; next: string | null }> {
+    const rows =
+      cursor === null
+        ? await this.db.all<SavedThreadRow>(SAVED_THREADS, userId, limit + 1)
+        : await this.db.all<SavedThreadRow>(SAVED_THREADS_AFTER, userId, cursor.savedAt, cursor.threadId, limit + 1);
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const directIds = [...new Set(page.filter((row) => row.roomKind === "direct").map((row) => row.roomId))];
+    const membersByRoom = new Map<RoomId, User[]>();
+    if (directIds.length > 0) {
+      const memberRows = await this.db.all<DirectMemberRow>(DIRECT_MEMBERS_FOR_ROOMS, JSON.stringify(directIds));
+      for (const member of memberRows) {
+        let list = membersByRoom.get(member.room_id);
+        if (!list) membersByRoom.set(member.room_id, (list = []));
+        list.push({ id: member.id, name: member.name });
+      }
+      for (const list of membersByRoom.values()) list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    }
+    const threads: SavedThreadEntry[] = page.map((row) => ({
+      roomId: row.roomId,
+      room:
+        row.roomKind === "direct"
+          ? { id: row.roomId, kind: "direct", members: membersByRoom.get(row.roomId) ?? [], activeAt: row.active_at }
+          : { id: row.roomId, kind: row.roomKind, name: row.roomName ?? "", icon: isRoomIcon(row.roomIcon) ? row.roomIcon : null },
+      threadId: row.threadId,
+      savedAt: row.savedAt,
+      unread: row.unread,
+      mentions: row.mentions,
+      unreadAt: row.unreadAt,
+      unreadMessageId: row.unreadMessageId,
+    }));
+    const last = threads.at(-1);
+    const next = hasMore && last ? encodeSavedThreadCursor({ savedAt: last.savedAt, threadId: last.threadId }) : null;
+    return { threads, next };
+  }
+
+  /** All saved thread ids for `userId` in `roomId`, or null if not a member. */
+  async roomSavedThreads(userId: UserId, roomId: RoomId): Promise<RoomSavedThreads | null> {
+    const [member, rows] = (await this.db.batch([
+      statement(MEMBERSHIP, roomId, userId),
+      statement(ROOM_SAVED_THREADS, userId, roomId),
+    ])) as [unknown[], Array<{ thread_id: string }>];
+    if (member.length === 0) return null;
+    return { threadIds: rows.map((row) => row.thread_id) };
+  }
+
+  /** Saves or removes `threadId` in `roomId` for `userId`, returning their updated saved count, or null if not a member. */
+  async setThreadSaved(userId: UserId, roomId: RoomId, threadId: string, saved: boolean, now: string): Promise<{ savedThreads: number } | null> {
+    const [member, , [countRow]] = (await this.db.batch([
+      statement(MEMBERSHIP, roomId, userId),
+      saved ? statement(SAVE_THREAD, userId, roomId, threadId, now) : statement(UNSAVE_THREAD, userId, roomId, threadId),
+      statement(SAVED_THREAD_COUNT, JSON.stringify([userId])),
+    ])) as [unknown[], unknown[], Array<{ count: number }>];
+    if (member.length === 0) return null;
+    return { savedThreads: countRow?.count ?? 0 };
+  }
+
+  /**
+   * Manually marks `threadId` in `roomId` unread for `userId` (`following = 1`, `unread_count = 1`),
+   * returning updated unread thread counts, or null if not a member.
+   */
+  async markThreadUnread(
+    userId: UserId,
+    roomId: RoomId,
+    threadId: string,
+    repliedAt: string,
+    unreadAt: string,
+    unreadMessageId: string,
+  ): Promise<{ counts: ThreadCounts } | null> {
+    const [saved, [countsRow]] = (await this.db.batch([
+      statement(MARK_THREAD_UNREAD, userId, roomId, threadId, repliedAt, unreadAt, unreadMessageId),
+      statement(UNREAD_THREADS, JSON.stringify([userId])),
+    ])) as [UserIdRow[], ThreadCountsRow[]];
+    if (saved.length === 0) return null;
+    return { counts: parseThreadCounts(countsRow?.counts) };
   }
 
   /** Members who currently have an unread followed thread in room `roomId` (`UNREAD_THREAD_FOLLOWERS`). */
@@ -6710,22 +6990,24 @@ export class WorkspaceStore {
    * threads, newest reply first within each group, using zero-sort index scans and an opaque cursor.
    */
   async followedThreads(userId: UserId, cursor: ThreadCursor | null = null, limit = THREADS_PAGE_SIZE): Promise<{ threads: ThreadFollow[]; next: string | null }> {
-    let rows: ThreadFollow[];
+    type RawThreadFollow = Omit<ThreadFollow, "saved"> & { saved: number };
+    let raw: RawThreadFollow[];
     if (cursor === null) {
       const [unread, read] = (await this.db.batch([
         statement(FOLLOWED_THREADS_UNREAD, userId, limit + 1),
         statement(FOLLOWED_THREADS_READ, userId, limit + 1),
-      ])) as [ThreadFollow[], ThreadFollow[]];
-      rows = [...unread, ...read];
+      ])) as [RawThreadFollow[], RawThreadFollow[]];
+      raw = [...unread, ...read];
     } else if (cursor.unread) {
       const [unread, read] = (await this.db.batch([
         statement(FOLLOWED_THREADS_UNREAD_AFTER, userId, cursor.repliedAt, cursor.threadId, limit + 1),
         statement(FOLLOWED_THREADS_READ, userId, limit + 1),
-      ])) as [ThreadFollow[], ThreadFollow[]];
-      rows = [...unread, ...read];
+      ])) as [RawThreadFollow[], RawThreadFollow[]];
+      raw = [...unread, ...read];
     } else {
-      rows = await this.db.all<ThreadFollow>(FOLLOWED_THREADS_READ_AFTER, userId, cursor.repliedAt, cursor.threadId, limit + 1);
+      raw = await this.db.all<RawThreadFollow>(FOLLOWED_THREADS_READ_AFTER, userId, cursor.repliedAt, cursor.threadId, limit + 1);
     }
+    const rows: ThreadFollow[] = raw.map((row) => ({ ...row, saved: row.saved === 1 }));
     const hasMore = rows.length > limit;
     const threads = rows.slice(0, limit);
     const last = threads.at(-1);
@@ -6733,17 +7015,18 @@ export class WorkspaceStore {
     return { threads, next };
   }
 
-  /** Stored follow and unread state for `userId` on thread `threadId` in room `roomId`, plus 1:1 DM flag. */
+  /** Stored follow, saved, and unread state for `userId` on thread `threadId` in room `roomId`, plus 1:1 DM flag. */
   async threadState(userId: UserId, roomId: RoomId, threadId: string): Promise<ThreadState> {
-    const [row] = await this.db.all<{ following: number | null; unreadAt: string | null; unreadMessageId: string | null; directPair: number }>(
+    const [row] = await this.db.all<{ following: number | null; unreadAt: string | null; unreadMessageId: string | null; saved: number; directPair: number }>(
       THREAD_STATE,
       userId,
       roomId,
       threadId,
     );
-    if (!row) return { following: null, unreadAt: null, unreadMessageId: null, directPair: false };
+    if (!row) return { following: null, saved: false, unreadAt: null, unreadMessageId: null, directPair: false };
     return {
       following: row.following === null ? null : row.following === 1,
+      saved: row.saved === 1,
       unreadAt: row.unreadAt,
       unreadMessageId: row.unreadMessageId,
       directPair: row.directPair === 1,
@@ -7774,6 +8057,7 @@ export class WorkspaceStore {
         madePrivate: false,
         ranked: isRanked(rank!),
         listener: listenerOf(listener!),
+        prunedSavedUserIds: [],
       };
     }
     if (changes.kind !== "closed") {
@@ -7782,17 +8066,28 @@ export class WorkspaceStore {
         sectionChanged,
       } = await changing([update, members, listening]);
       // Nobody new is in it, so nobody's sidebar has left it out.
-      return { roomChanged: updated!.length > 0, sectionChanged, memberIds: userIdsOf(after!), addedIds: [], removedIds: [], madePrivate: false, ranked: false, listener: listenerOf(listener!) };
+      return {
+        roomChanged: updated!.length > 0,
+        sectionChanged,
+        memberIds: userIdsOf(after!),
+        addedIds: [],
+        removedIds: [],
+        madePrivate: false,
+        ranked: false,
+        listener: listenerOf(listener!),
+        prunedSavedUserIds: [],
+      };
     }
     const memberIds = JSON.stringify(changes.memberIds);
     // Whether it was open, and whom it takes out, are read before the room's kind changes, which says whether anyone suspended stays.
     const {
-      answers: [madePrivate, , removed, , updated, added, , after, rank, listener],
+      answers: [madePrivate, , removed, prunedSaved, , updated, added, , after, rank, listener],
       sectionChanged,
     } = await changing([
       statement(QUEUE_OPEN_ROOMS_ONLY_REVOCATION, OPEN_ROOMS_ONLY, code, dueAt, roomId),
       statement(QUEUE_MEMBER_REVOCATIONS, code, dueAt, roomId, memberIds),
       statement(REVOKE_ROOM_FROM_OTHERS, roomId, memberIds),
+      statement(PRUNE_ROOM_SAVED_THREADS, roomId),
       statement(QUEUE_READERS_OF_KIND, roomId, "closed"),
       update,
       statement(GRANT_ROOM_TO_USERS, roomId, now, now, memberIds),
@@ -7810,6 +8105,7 @@ export class WorkspaceStore {
       madePrivate: madePrivate!.length > 0,
       ranked: isRanked(rank!),
       listener: listenerOf(listener!),
+      prunedSavedUserIds: userIdsOf(prunedSaved!),
     };
   }
 
@@ -7830,9 +8126,10 @@ export class WorkspaceStore {
   ): Promise<SavedRoomChange> {
     const removing = JSON.stringify(removedIds);
     const adding = JSON.stringify(addedIds);
-    const [, removed, added, , after, rank, listener] = (await this.db.batch([
+    const [, removed, prunedSaved, added, , after, rank, listener] = (await this.db.batch([
       statement(QUEUE_REVOCATIONS_OF_MEMBERS, code, dueAt, roomId, removing),
       statement(REVOKE_ROOM_FROM_USERS, roomId, removing),
+      statement(PRUNE_ROOM_SAVED_THREADS, roomId),
       statement(GRANT_ROOM_TO_USERS, roomId, now, now, adding),
       queueingJoinLinesIn(roomId, adding, now, joinLinesEverywhere),
       statement(ROOM_MEMBERS, roomId),
@@ -7848,6 +8145,7 @@ export class WorkspaceStore {
       madePrivate: false,
       ranked: isRanked(rank!),
       listener: listenerOf(listener!),
+      prunedSavedUserIds: userIdsOf(prunedSaved!),
     };
   }
 
@@ -7857,12 +8155,14 @@ export class WorkspaceStore {
     return row!.found === 1;
   }
 
-  /** Takes someone out of a room, and in the same transaction queues closing their sockets there with `code`, due at `dueAt`. */
-  async leaveRoom(roomId: RoomId, userId: UserId, code: CloseCode, dueAt: number): Promise<void> {
-    await this.db.batch([
+  /** Takes someone out of a room, deletes their saved threads there, and in the same transaction queues closing their sockets there with `code`, due at `dueAt`. Returns whether any saved thread was deleted. */
+  async leaveRoom(roomId: RoomId, userId: UserId, code: CloseCode, dueAt: number): Promise<boolean> {
+    const [, , deletedSaved] = (await this.db.batch([
       statement(`INSERT INTO pending_revocations (room_id, tag, code, due_at) VALUES (?, ?, ?, ?)`, roomId, userId, code, dueAt),
       statement(`DELETE FROM memberships WHERE room_id = ? AND user_id = ?`, roomId, userId),
-    ]);
+      statement(`DELETE FROM saved_threads WHERE user_id = ? AND room_id = ? RETURNING user_id`, userId, roomId),
+    ])) as unknown[][];
+    return deletedSaved!.length > 0;
   }
 
   /** The kind of room `roomId`, DMs included, and whether someone can change it, unless they aren't in it. */

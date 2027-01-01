@@ -102,6 +102,7 @@ import emailRequestBuckets from "../migrations/0101_email_request_buckets.sql";
 import emailCodeWindows from "../migrations/0102_email_code_windows.sql";
 import claimedAccounts from "../migrations/0103_claimed_accounts.sql";
 import scheduledAuthorizedAt from "../migrations/0104_scheduled_authorized_at.sql";
+import savedThreads from "../migrations/9001_saved_threads.sql";
 import searchIndex from "../search-migrations/0001_search_index.sql";
 import searchResults from "../search-migrations/0002_search_results.sql";
 import searchFilters from "../search-migrations/0003_search_filters.sql";
@@ -234,6 +235,7 @@ export const MIGRATIONS: Migration[] = [
   { name: "0102_email_code_windows.sql", scope: "workspace", sql: emailCodeWindows },
   { name: "0103_claimed_accounts.sql", scope: "workspace", sql: claimedAccounts },
   { name: "0104_scheduled_authorized_at.sql", scope: "room", sql: scheduledAuthorizedAt },
+  { name: "9001_saved_threads.sql", scope: "workspace", sql: savedThreads },
 ];
 
 /**

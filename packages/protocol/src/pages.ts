@@ -70,7 +70,9 @@ export type WorkspacePage =
   /** Hangs, at `/hangs`: the hangs going on in someone's rooms, and the recent ones. */
   | { page: "hangs" }
   /** Threads, at `/threads`: the threads someone follows, unread first, then the latest reply first. */
-  | { page: "threads" };
+  | { page: "threads" }
+  /** Later, at `/later`: the threads someone saved for later, newest saved first. */
+  | { page: "later" };
 
 /** Rails' names for each kind of room's controller. */
 export const KIND_SEGMENTS = { open: "opens", closed: "closeds", direct: "directs" } as const satisfies Record<RoomKind, string>;
@@ -92,6 +94,7 @@ export const HANGS_PATH = "/hangs";
 /** Hangs' address from when they were called huddles, which links shared then, and History, still open. */
 const HUDDLES_PATH = "/huddles";
 export const THREADS_PATH = "/threads";
+export const LATER_PATH = "/later";
 
 /**
  * A message's thread, which opens beside its room, or a reply's permalink there, which opens the thread at
@@ -139,6 +142,7 @@ export function workspacePageOf(pathname: string): WorkspacePage | null {
   if (pathname === SEARCHES_PATH) return { page: "search" };
   if (pathname === HANGS_PATH || pathname === HUDDLES_PATH) return { page: "hangs" };
   if (pathname === THREADS_PATH) return { page: "threads" };
+  if (pathname === LATER_PATH) return { page: "later" };
   if (/^\/users\/[^/]+\/profile$/.test(pathname)) return { page: "profile" };
   if (/^\/users\/[^/]+\/push_subscriptions$/.test(pathname)) return { page: "push-subscriptions" };
   const person = pathname.match(/^\/users\/([^/]+)$/);
